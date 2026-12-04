@@ -32,6 +32,7 @@
   const progressBar = document.getElementById("progressBar");
   const progressSpeed = document.getElementById("progressSpeed");
   const progressEta = document.getElementById("progressEta");
+  const cancelBtn = document.getElementById("cancelBtn");
 
   const readyPanel = document.getElementById("readyPanel");
   const readyFileMeta = document.getElementById("readyFileMeta");
@@ -48,6 +49,9 @@
   let selectedIndex = 0;
   let isDownloading = false;
   let isDemoMode = false;
+  let currentJobId = null;
+  let currentEventSource = null;
+  let cancelRequested = false;
 
   if (!supportsFilePicker) {
     saveModeText.textContent =
@@ -342,8 +346,18 @@
 
     if (isDemoMode) {
       isDownloading = true;
+      cancelRequested = false;
       downloadBtn.disabled = true;
+      cancelBtn.disabled = false;
+      cancelBtn.classList.remove("hidden");
       for (let p = 0; p <= 100; p += 20) {
+        if (cancelRequested) {
+          setProgressUI({ stage: "已中斷下載", percent: p });
+          cancelBtn.classList.add("hidden");
+          isDownloading = false;
+          downloadBtn.disabled = false;
+          return;
+        }
         setProgressUI({
           stage:
             p < 80
@@ -357,6 +371,7 @@
         });
         await new Promise((r) => setTimeout(r, 280));
       }
+      cancelBtn.classList.add("hidden");
       if (fileHandle) {
         try {
           const writable = await fileHandle.createWritable();
@@ -374,8 +389,12 @@
     }
 
     isDownloading = true;
+    cancelRequested = false;
+    currentJobId = null;
     downloadBtn.disabled = true;
     readyPanel.classList.add("hidden");
+    cancelBtn.disabled = false;
+    cancelBtn.classList.remove("hidden");
     setProgressUI({ stage: "正在建立下載任務…", percent: 0 });
 
     try {
@@ -396,13 +415,24 @@
       }
 
       const jobId = data.job_id;
+      currentJobId = jobId;
+
+      if (cancelRequested) {
+        await fetch(`/api/cancel/${jobId}`, { method: "POST" }).catch(() => {});
+        setProgressUI({ stage: "已中斷下載", percent: 0 });
+        return;
+      }
+
       await new Promise((resolve, reject) => {
         const es = new EventSource(`/api/progress/${jobId}`);
+        currentEventSource = es;
         es.onmessage = async (event) => {
           const payload = JSON.parse(event.data);
           setProgressUI(payload);
           if (payload.status === "ready") {
             es.close();
+            currentEventSource = null;
+            cancelBtn.classList.add("hidden");
             try {
               await saveCompletedFile(
                 jobId,
@@ -414,24 +444,58 @@
             } catch (saveErr) {
               reject(saveErr);
             }
+          } else if (payload.status === "cancelled") {
+            es.close();
+            currentEventSource = null;
+            cancelBtn.classList.add("hidden");
+            setProgressUI({ stage: "已中斷下載", percent: payload.percent || 0 });
+            resolve();
           } else if (payload.status === "error") {
             es.close();
+            currentEventSource = null;
             reject(new Error(payload.error || "下載過程中發生錯誤"));
           }
         };
         es.onerror = () => {
           es.close();
-          reject(new Error("下載進度連線中斷，請稍後再試"));
+          currentEventSource = null;
+          if (cancelRequested) {
+            setProgressUI({ stage: "已中斷下載", percent: 0 });
+            resolve();
+          } else {
+            reject(new Error("下載進度連線中斷，請稍後再試"));
+          }
         };
       });
     } catch (err) {
-      showError(err.message || "下載失敗");
-      progressPanel.classList.add("hidden");
+      if (!cancelRequested) {
+        showError(err.message || "下載失敗");
+        progressPanel.classList.add("hidden");
+      }
     } finally {
       isDownloading = false;
+      currentJobId = null;
+      currentEventSource = null;
       downloadBtn.disabled = false;
+      cancelBtn.classList.add("hidden");
     }
   }
+
+  async function cancelCurrentDownload() {
+    if (!isDownloading) return;
+    cancelRequested = true;
+    cancelBtn.disabled = true;
+    progressStage.textContent = "正在中斷下載…";
+    if (currentJobId) {
+      try {
+        await fetch(`/api/cancel/${currentJobId}`, { method: "POST" });
+      } catch {
+        // ignore network errors during cancel
+      }
+    }
+  }
+
+  cancelBtn.addEventListener("click", cancelCurrentDownload);
 
   // Event Listeners
   parseForm.addEventListener("submit", (e) => {
