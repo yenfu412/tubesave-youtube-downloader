@@ -611,6 +611,35 @@ body {
   color: var(--accent);
 }
 
+.progress-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cancel-btn {
+  border: 1px solid var(--accent-border);
+  background: var(--surface);
+  color: var(--accent-hover);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.cancel-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.cancel-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .progress-track {
   height: 7px;
   background: #e2dfd7;
