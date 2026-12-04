@@ -8,10 +8,56 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=4" />
+  <link rel="stylesheet" href="/static/style.css?v=5" />
 </head>
 <body>
-  <div class="page-shell">
+  <div id="authGate" class="auth-gate hidden" aria-live="polite">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 18.5h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-name">TubeSave</span>
+      </div>
+      <h1 class="auth-title">輸入密碼以繼續</h1>
+      <p class="auth-subtitle">此下載器已啟用密碼保護，驗證後即可進入使用。</p>
+
+      <form id="loginForm" class="auth-form" autocomplete="on">
+        <input type="text" name="username" value="tubesave" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true" />
+        <div class="auth-input-wrap">
+          <input
+            type="password"
+            id="loginPassword"
+            name="password"
+            placeholder="請輸入存取密碼"
+            autocomplete="current-password"
+            required
+          />
+          <button type="button" id="togglePwBtn" class="icon-btn" aria-label="顯示或隱藏密碼" title="顯示/隱藏密碼">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" stroke="currentColor" stroke-width="1.8"/>
+              <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+        </div>
+
+        <label class="remember-row">
+          <input type="checkbox" id="rememberCheckbox" checked />
+          <span>記住登入狀態（30 天內免重複輸入密碼）</span>
+        </label>
+
+        <div id="loginError" class="alert alert-error hidden" role="alert">
+          <span id="loginErrorText"></span>
+        </div>
+
+        <button type="submit" id="loginBtn" class="auth-submit-btn">進入網站</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="appShell" class="page-shell hidden">
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
@@ -23,6 +69,7 @@
       </div>
       <div class="status-group" id="systemStatus" aria-live="polite">
         <span class="status-chip" id="ffmpegBadge">檢查環境中…</span>
+        <button type="button" id="logoutBtn" class="logout-btn hidden">登出</button>
       </div>
     </header>
 
@@ -181,6 +228,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
