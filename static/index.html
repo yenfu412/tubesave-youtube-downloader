@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TubeSave — YouTube 影片畫質下載器</title>
+  <meta name="description" content="貼上 YouTube 影片網址，自由選擇 4K、1080p、720p 或純音訊格式，並直接指定電腦上的儲存資料夾下載。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="page-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 18.5h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-name">TubeSave</span>
+      </div>
+      <div class="status-group" id="systemStatus" aria-live="polite">
+        <span class="status-chip" id="ffmpegBadge">檢查環境中…</span>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <section class="hero">
+        <h1>YouTube 影片下載器</h1>
+        <p class="hero-subtitle">貼上影片網址，挑選想保存的畫質或音訊格式，直接選擇電腦儲存位置。</p>
+
+        <form id="parseForm" class="url-bar" novalidate>
+          <div class="input-wrap">
+            <svg class="input-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <input
+              type="url"
+              id="urlInput"
+              name="url"
+              placeholder="貼上 YouTube 影片網址（例如 https://www.youtube.com/watch?v=...）"
+              autocomplete="off"
+              spellcheck="false"
+              required
+            />
+            <button type="button" id="clearBtn" class="icon-btn hidden" aria-label="清除網址" title="清除">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <button type="button" id="pasteBtn" class="paste-btn">貼上</button>
+          </div>
+          <button type="submit" id="parseBtn" class="primary-btn">
+            <span class="btn-label">解析影片</span>
+            <span class="spinner hidden" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <div id="errorBanner" class="alert alert-error hidden" role="alert">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/>
+            <path d="M12 8v5m0 3.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span id="errorText"></span>
+        </div>
+
+        <div id="offlineNotice" class="alert alert-info hidden">
+          <div class="alert-info-body">
+            <p><strong>離線預覽模式：</strong>目前伺服器未安裝 <code>yt-dlp</code>，無法連線解析真實 YouTube 網址。將專案部署至您的電腦執行即可下載真實影片。</p>
+            <button type="button" id="demoPreviewBtn" class="secondary-btn-sm">載入範例影片預覽介面</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="resultSection" class="result-card hidden" aria-live="polite">
+        <div class="video-header">
+          <div class="thumb-wrap">
+            <img id="videoThumb" src="" alt="影片縮圖" />
+            <span id="videoDuration" class="duration-badge">00:00</span>
+          </div>
+          <div class="video-meta">
+            <h2 id="videoTitle" class="video-title"></h2>
+            <div class="meta-row">
+              <span id="videoUploader" class="meta-item"></span>
+              <span class="meta-sep">•</span>
+              <span id="videoViews" class="meta-item"></span>
+            </div>
+            <a id="videoLink" class="meta-link" href="#" target="_blank" rel="noopener noreferrer">在 YouTube 開啟原片 ↗</a>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="format-toolbar">
+          <div class="segmented-tabs" role="tablist" aria-label="下載類型">
+            <button type="button" role="tab" id="tabVideo" class="seg-tab active" aria-selected="true" data-mode="video">
+              影片 + 音訊 (MP4)
+            </button>
+            <button type="button" role="tab" id="tabAudio" class="seg-tab" aria-selected="false" data-mode="audio">
+              純音訊 (MP3 / M4A)
+            </button>
+          </div>
+          <span class="format-hint" id="formatHint">選擇想要的畫質</span>
+        </div>
+
+        <div id="formatList" class="format-list" role="radiogroup" aria-label="畫質與格式清單"></div>
+
+        <div id="progressPanel" class="progress-panel hidden">
+          <div class="progress-top">
+            <span id="progressStage" class="progress-stage">準備下載…</span>
+            <span id="progressPercent" class="progress-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="progressSpeed"></span>
+            <span id="progressEta"></span>
+          </div>
+        </div>
+
+        <div class="action-footer">
+          <div class="save-mode-info" id="saveModeInfo">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            </svg>
+            <span id="saveModeText">點擊下載後將開啟「另存新檔」視窗，自由指定電腦儲存位置</span>
+          </div>
+          <button type="button" id="downloadBtn" class="download-btn">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 4v11m0 0l-4-4m4 4l4-4M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="downloadBtnText">選擇位置並下載</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="guide-strip" aria-label="使用說明">
+        <div class="guide-step">
+          <span class="step-num">01</span>
+          <div>
+            <h3>複製網址</h3>
+            <p>複製任意 YouTube 影片或 Shorts 連結並貼上。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="step-num">02</span>
+          <div>
+            <h3>挑選畫質</h3>
+            <p>自由選擇 4K、1080p、720p 或轉存 MP3 / M4A。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="step-num">03</span>
+          <div>
+            <h3>指定儲存位置</h3>
+            <p>透過電腦「另存新檔」視窗決定存放資料夾與檔名。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>請僅下載您擁有合法使用權或個人備份用途的影片內容。</p>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
