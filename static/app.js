@@ -1,0 +1,519 @@
+(() => {
+  const parseForm = document.getElementById("parseForm");
+  const urlInput = document.getElementById("urlInput");
+  const pasteBtn = document.getElementById("pasteBtn");
+  const clearBtn = document.getElementById("clearBtn");
+  const parseBtn = document.getElementById("parseBtn");
+  const parseBtnLabel = parseBtn.querySelector(".btn-label");
+  const parseSpinner = parseBtn.querySelector(".spinner");
+
+  const ffmpegBadge = document.getElementById("ffmpegBadge");
+  const errorBanner = document.getElementById("errorBanner");
+  const errorText = document.getElementById("errorText");
+  const offlineNotice = document.getElementById("offlineNotice");
+  const demoPreviewBtn = document.getElementById("demoPreviewBtn");
+
+  const resultSection = document.getElementById("resultSection");
+  const videoThumb = document.getElementById("videoThumb");
+  const videoDuration = document.getElementById("videoDuration");
+  const videoTitle = document.getElementById("videoTitle");
+  const videoUploader = document.getElementById("videoUploader");
+  const videoViews = document.getElementById("videoViews");
+  const videoLink = document.getElementById("videoLink");
+
+  const tabVideo = document.getElementById("tabVideo");
+  const tabAudio = document.getElementById("tabAudio");
+  const formatHint = document.getElementById("formatHint");
+  const formatList = document.getElementById("formatList");
+
+  const progressPanel = document.getElementById("progressPanel");
+  const progressStage = document.getElementById("progressStage");
+  const progressPercent = document.getElementById("progressPercent");
+  const progressBar = document.getElementById("progressBar");
+  const progressSpeed = document.getElementById("progressSpeed");
+  const progressEta = document.getElementById("progressEta");
+
+  const saveModeText = document.getElementById("saveModeText");
+  const downloadBtn = document.getElementById("downloadBtn");
+  const downloadBtnText = document.getElementById("downloadBtnText");
+
+  const supportsFilePicker = typeof window.showSaveFilePicker === "function";
+
+  let currentVideo = null;
+  let currentMode = "video";
+  let selectedIndex = 0;
+  let isDownloading = false;
+  let isDemoMode = false;
+
+  if (!supportsFilePicker) {
+    saveModeText.textContent =
+      "將透過瀏覽器下載；可在瀏覽器設定中開啟「下載前詢問儲存位置」自訂資料夾";
+    downloadBtnText.textContent = "下載至電腦";
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return "大小預估中";
+    const units = ["B", "KB", "MB", "GB"];
+    let i = 0;
+    let val = bytes;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function formatViews(count) {
+    if (!count) return "觀看次數未知";
+    if (count >= 100000000) return `${(count / 100000000).toFixed(1)} 億次觀看`;
+    if (count >= 10000) return `${(count / 10000).toFixed(1)} 萬次觀看`;
+    return `${count.toLocaleString("zh-TW")} 次觀看`;
+  }
+
+  function formatDuration(seconds, str) {
+    if (str) return str;
+    if (!seconds) return "LIVE";
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function sanitizeClientFilename(name) {
+    return (
+      name
+        .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
+        .trim()
+        .slice(0, 100) || "youtube_video"
+    );
+  }
+
+  function showError(msg) {
+    errorText.textContent = msg;
+    errorBanner.classList.remove("hidden");
+  }
+
+  function clearError() {
+    errorBanner.classList.add("hidden");
+    errorText.textContent = "";
+  }
+
+  function setParsing(loading) {
+    parseBtn.disabled = loading;
+    parseBtnLabel.textContent = loading ? "解析中…" : "解析影片";
+    parseSpinner.classList.toggle("hidden", !loading);
+  }
+
+  function updateClearButton() {
+    clearBtn.classList.toggle("hidden", urlInput.value.trim().length === 0);
+  }
+
+  async function checkHealth() {
+    try {
+      const res = await fetch("/api/health");
+      const data = await res.json();
+      if (data.yt_dlp_installed && data.ffmpeg) {
+        ffmpegBadge.textContent = "已就緒 · 支援 4K / MP3 合併";
+        ffmpegBadge.classList.add("ready");
+      } else if (data.yt_dlp_installed && !data.ffmpeg) {
+        ffmpegBadge.textContent = "已就緒 · 建議安裝 FFmpeg 以支援 1080p+";
+      } else {
+        ffmpegBadge.textContent = "離線預覽模式";
+        offlineNotice.classList.remove("hidden");
+      }
+    } catch {
+      ffmpegBadge.textContent = "無法連線至本機服務";
+    }
+  }
+
+  function renderFormats() {
+    if (!currentVideo) return;
+    const list =
+      currentMode === "video"
+        ? currentVideo.video_formats
+        : currentVideo.audio_formats;
+
+    formatHint.textContent =
+      currentMode === "video"
+        ? `共 ${list.length} 種可用畫質`
+        : `共 ${list.length} 種音訊格式`;
+
+    formatList.innerHTML = "";
+    selectedIndex = 0;
+
+    if (!list || list.length === 0) {
+      formatList.innerHTML =
+        '<p style="grid-column: 1 / -1; color: var(--ink-muted); font-size: 0.9rem;">此模式目前沒有可用的格式。</p>';
+      downloadBtn.disabled = true;
+      return;
+    }
+
+    downloadBtn.disabled = false;
+
+    list.forEach((fmt, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "format-option" + (idx === selectedIndex ? " selected" : "");
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", idx === selectedIndex ? "true" : "false");
+
+      const subText =
+        currentMode === "video"
+          ? `${(fmt.ext || "mp4").toUpperCase()} · ${fmt.codec || "H.264"}${fmt.fps ? ` · ${fmt.fps}fps` : ""}`
+          : `${(fmt.ext || "mp3").toUpperCase()} · 純音訊`;
+
+      btn.innerHTML = `
+        <div class="format-left">
+          <span class="radio-dot" aria-hidden="true"></span>
+          <div class="format-main">
+            <div class="format-title-row">
+              <span class="format-res">${fmt.label}</span>
+              <span class="quality-badge">${fmt.quality_tag}</span>
+            </div>
+            <span class="format-sub">${subText}</span>
+          </div>
+        </div>
+        <span class="format-size">${formatBytes(fmt.filesize)}</span>
+      `;
+
+      btn.addEventListener("click", () => {
+        if (isDownloading) return;
+        selectedIndex = idx;
+        formatList.querySelectorAll(".format-option").forEach((el, i) => {
+          const active = i === idx;
+          el.classList.toggle("selected", active);
+          el.setAttribute("aria-checked", active ? "true" : "false");
+        });
+      });
+
+      formatList.appendChild(btn);
+    });
+  }
+
+  function renderVideo(data, demo = false) {
+    currentVideo = data;
+    isDemoMode = demo;
+    currentMode = "video";
+
+    tabVideo.classList.add("active");
+    tabVideo.setAttribute("aria-selected", "true");
+    tabAudio.classList.remove("active");
+    tabAudio.setAttribute("aria-selected", "false");
+
+    videoThumb.src = data.thumbnail || "";
+    videoDuration.textContent = formatDuration(data.duration, data.duration_string);
+    videoTitle.textContent = data.title;
+    videoUploader.textContent = data.uploader;
+    videoViews.textContent = formatViews(data.view_count);
+    videoLink.href = data.webpage_url || "#";
+
+    progressPanel.classList.add("hidden");
+    resultSection.classList.remove("hidden");
+    renderFormats();
+  }
+
+  async function parseUrl(url) {
+    clearError();
+    if (!url.trim()) {
+      showError("請先貼上 YouTube 影片網址");
+      return;
+    }
+
+    setParsing(true);
+    try {
+      const res = await fetch("/api/info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: url.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "無法解析此影片網址");
+      }
+      renderVideo(data, false);
+    } catch (err) {
+      showError(err.message || "解析失敗，請確認網址是否正確");
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  function setProgressUI({ stage, percent, speed, eta }) {
+    progressPanel.classList.remove("hidden");
+    progressStage.textContent = stage || "處理中…";
+    const pct = Math.max(0, Math.min(100, Number(percent || 0)));
+    progressPercent.textContent = `${pct.toFixed(pct === 100 ? 0 : 1)}%`;
+    progressBar.style.width = `${pct}%`;
+    progressSpeed.textContent = speed ? `速度 ${formatBytes(speed)}/s` : "";
+    progressEta.textContent =
+      eta !== null && eta !== undefined && eta > 0 ? `預估剩餘 ${eta} 秒` : "";
+  }
+
+  async function saveCompletedFile(jobId, fileHandle, fallbackName) {
+    const fileUrl = `/api/file/${jobId}`;
+
+    if (fileHandle) {
+      setProgressUI({
+        stage: "正在寫入您選擇的電腦資料夾…",
+        percent: 100,
+      });
+      const response = await fetch(fileUrl);
+      if (!response.ok) {
+        throw new Error("無法取得已下載的檔案");
+      }
+      const writable = await fileHandle.createWritable();
+      if (response.body && response.body.pipeTo) {
+        await response.body.pipeTo(writable);
+      } else {
+        const blob = await response.blob();
+        await writable.write(blob);
+        await writable.close();
+      }
+      setProgressUI({
+        stage: `已成功儲存至「${fileHandle.name}」`,
+        percent: 100,
+      });
+      return;
+    }
+
+    // Standard browser download fallback
+    const a = document.createElement("a");
+    a.href = fileUrl;
+    a.download = fallbackName || "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setProgressUI({
+      stage: "已開始傳送檔案至瀏覽器下載！",
+      percent: 100,
+    });
+  }
+
+  async function startDownload() {
+    if (!currentVideo || isDownloading) return;
+    clearError();
+
+    const list =
+      currentMode === "video"
+        ? currentVideo.video_formats
+        : currentVideo.audio_formats;
+    const chosen = list[selectedIndex];
+    if (!chosen) return;
+
+    const ext = chosen.ext || (currentMode === "audio" ? "mp3" : "mp4");
+    const suggestedName = `${sanitizeClientFilename(currentVideo.title)}.${ext}`;
+
+    // If the browser supports File System Access API, ask where to save immediately
+    // while the user click gesture is active.
+    let fileHandle = null;
+    if (supportsFilePicker) {
+      try {
+        const mimeType =
+          ext === "mp3"
+            ? "audio/mpeg"
+            : ext === "m4a"
+            ? "audio/mp4"
+            : "video/mp4";
+        fileHandle = await window.showSaveFilePicker({
+          suggestedName,
+          types: [
+            {
+              description:
+                currentMode === "audio" ? "音訊檔案" : "影片檔案",
+              accept: { [mimeType]: [`.${ext}`] },
+            },
+          ],
+        });
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return; // User cancelled Save As dialog
+        }
+        // Fallback to standard browser download if picker fails
+        fileHandle = null;
+      }
+    }
+
+    if (isDemoMode) {
+      isDownloading = true;
+      downloadBtn.disabled = true;
+      for (let p = 0; p <= 100; p += 20) {
+        setProgressUI({
+          stage:
+            p < 80
+              ? "（預覽模擬）正在下載媒體串流…"
+              : p < 100
+              ? "（預覽模擬）正在合併高畫質影音軌…"
+              : "（預覽模擬）完成！在本機部署後即可儲存真實影片",
+          percent: p,
+          speed: p < 100 ? 12.4 * 1024 * 1024 : null,
+          eta: p < 100 ? Math.ceil((100 - p) / 20) : 0,
+        });
+        await new Promise((r) => setTimeout(r, 280));
+      }
+      if (fileHandle) {
+        try {
+          const writable = await fileHandle.createWritable();
+          await writable.write(
+            "此為 TubeSave 離線預覽模式產生的測試檔。請在您的電腦安裝 yt-dlp 並啟動本專案即可下載真實 YouTube 影片。"
+          );
+          await writable.close();
+        } catch {
+          // ignore
+        }
+      }
+      isDownloading = false;
+      downloadBtn.disabled = false;
+      return;
+    }
+
+    isDownloading = true;
+    downloadBtn.disabled = true;
+    setProgressUI({ stage: "正在建立下載任務…", percent: 0 });
+
+    try {
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: currentVideo.webpage_url,
+          format_id: chosen.format_id,
+          mode: currentMode,
+          audio_format: chosen.ext || "mp3",
+          audio_bitrate: chosen.bitrate || "192",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "無法啟動下載");
+      }
+
+      const jobId = data.job_id;
+      await new Promise((resolve, reject) => {
+        const es = new EventSource(`/api/progress/${jobId}`);
+        es.onmessage = async (event) => {
+          const payload = JSON.parse(event.data);
+          setProgressUI(payload);
+          if (payload.status === "ready") {
+            es.close();
+            try {
+              await saveCompletedFile(
+                jobId,
+                fileHandle,
+                payload.filename || suggestedName
+              );
+              resolve();
+            } catch (saveErr) {
+              reject(saveErr);
+            }
+          } else if (payload.status === "error") {
+            es.close();
+            reject(new Error(payload.error || "下載過程中發生錯誤"));
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          reject(new Error("下載進度連線中斷，請稍後再試"));
+        };
+      });
+    } catch (err) {
+      showError(err.message || "下載失敗");
+      progressPanel.classList.add("hidden");
+    } finally {
+      isDownloading = false;
+      downloadBtn.disabled = false;
+    }
+  }
+
+  // Event Listeners
+  parseForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    parseUrl(urlInput.value);
+  });
+
+  urlInput.addEventListener("input", updateClearButton);
+
+  clearBtn.addEventListener("click", () => {
+    urlInput.value = "";
+    updateClearButton();
+    clearError();
+    urlInput.focus();
+  });
+
+  pasteBtn.addEventListener("click", async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        urlInput.value = text.trim();
+        updateClearButton();
+        if (/youtube\.com|youtu\.be/i.test(text)) {
+          parseUrl(text);
+        }
+      }
+    } catch {
+      urlInput.focus();
+      showError("瀏覽器未授權剪貼簿存取，請直接在輸入框按 Ctrl+V / Cmd+V 貼上。");
+    }
+  });
+
+  [tabVideo, tabAudio].forEach((tab) => {
+    tab.addEventListener("click", () => {
+      if (isDownloading) return;
+      currentMode = tab.dataset.mode;
+      tabVideo.classList.toggle("active", currentMode === "video");
+      tabVideo.setAttribute("aria-selected", currentMode === "video" ? "true" : "false");
+      tabAudio.classList.toggle("active", currentMode === "audio");
+      tabAudio.setAttribute("aria-selected", currentMode === "audio" ? "true" : "false");
+      renderFormats();
+    });
+  });
+
+  downloadBtn.addEventListener("click", startDownload);
+
+  demoPreviewBtn.addEventListener("click", () => {
+    clearError();
+    const demoSvg = encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+        <defs>
+          <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#1f2937"/>
+            <stop offset="100%" stop-color="#0f172a"/>
+          </linearGradient>
+        </defs>
+        <rect width="640" height="360" fill="url(#g)"/>
+        <circle cx="320" cy="180" r="44" fill="#dc2626"/>
+        <polygon points="308,160 308,200 344,180" fill="#ffffff"/>
+        <text x="320" y="268" text-anchor="middle" fill="#e5e7eb" font-family="sans-serif" font-size="18" font-weight="600">4K HDR Scenic Demo Preview</text>
+      </svg>`
+    );
+    urlInput.value = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    updateClearButton();
+    renderVideo(
+      {
+        title: "東京夜景 4K 60fps HDR 漫步實拍 — 澀谷與新宿街頭紀實",
+        uploader: "Tokyo Walk Studio",
+        duration: 814,
+        duration_string: "13:34",
+        view_count: 1842300,
+        thumbnail: `data:image/svg+xml;charset=utf-8,${demoSvg}`,
+        webpage_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        video_formats: [
+          { format_id: "demo-2160", height: 2160, label: "2160p60", quality_tag: "4K Ultra HD", fps: 60, ext: "mp4", codec: "VP9", filesize: 892 * 1024 * 1024 },
+          { format_id: "demo-1440", height: 1440, label: "1440p60", quality_tag: "2K QHD", fps: 60, ext: "mp4", codec: "VP9", filesize: 438 * 1024 * 1024 },
+          { format_id: "demo-1080", height: 1080, label: "1080p60", quality_tag: "Full HD", fps: 60, ext: "mp4", codec: "H.264", filesize: 214 * 1024 * 1024 },
+          { format_id: "demo-720", height: 720, label: "720p", quality_tag: "HD", fps: 30, ext: "mp4", codec: "H.264", filesize: 96 * 1024 * 1024 },
+          { format_id: "demo-480", height: 480, label: "480p", quality_tag: "SD", fps: 30, ext: "mp4", codec: "H.264", filesize: 52 * 1024 * 1024 },
+          { format_id: "demo-360", height: 360, label: "360p", quality_tag: "低畫質", fps: 30, ext: "mp4", codec: "H.264", filesize: 28 * 1024 * 1024 },
+        ],
+        audio_formats: [
+          { format_id: "demo-mp3-320", label: "MP3 320 kbps", quality_tag: "極致音質", ext: "mp3", bitrate: "320", filesize: 32.5 * 1024 * 1024 },
+          { format_id: "demo-mp3-192", label: "MP3 192 kbps", quality_tag: "標準音質", ext: "mp3", bitrate: "192", filesize: 19.5 * 1024 * 1024 },
+          { format_id: "demo-m4a", label: "M4A 原始音軌", quality_tag: "快速無損封裝", ext: "m4a", bitrate: "0", filesize: 13.2 * 1024 * 1024 },
+        ],
+      },
+      true
+    );
+  });
+
+  checkHealth();
+})();
