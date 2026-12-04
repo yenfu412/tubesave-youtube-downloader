@@ -654,6 +654,30 @@ body {
   transition: width 0.25s ease;
 }
 
+.progress-fill.merging {
+  background-image: linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.22) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.22) 50%,
+    rgba(255, 255, 255, 0.22) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 24px 24px;
+  animation: progressStripes 0.9s linear infinite;
+}
+
+@keyframes progressStripes {
+  from {
+    background-position: 24px 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
 .progress-meta {
   display: flex;
   justify-content: space-between;
