@@ -331,38 +331,99 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
     update_job(
         job_id,
         status="downloading",
-        stage="正在連線至 YouTube...",
+        stage="步驟 1/3：正在連線至 YouTube...",
         percent=0.0,
         job_dir=str(job_dir),
     )
+
+    is_audio_only = req.mode == "audio"
+    stream_state = {
+        "index": 0,
+        "current_file": None,
+        "completed_bytes": 0,
+        "expected_merge_bytes": 0,
+        "input_files": set(),
+    }
 
     def progress_hook(d: Dict[str, Any]) -> None:
         if cancel_event.is_set():
             raise DownloadCancelledError("使用者已中斷下載")
         status = d.get("status")
+        filename = d.get("filename")
+
+        if filename and filename != stream_state["current_file"]:
+            stream_state["current_file"] = filename
+            stream_state["index"] += 1
+            stream_state["input_files"].add(Path(filename).name)
+
+        idx = stream_state["index"]
+
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes") or 0
-            pct = (downloaded / total * 100.0) if total > 0 else 0.0
-            speed = d.get("speed")
-            eta = d.get("eta")
+            raw_pct = (downloaded / total) if total > 0 else 0.0
+            raw_pct = max(0.0, min(1.0, raw_pct))
+
+            if is_audio_only:
+                # Audio-only: download 0% -> 80%, convert/finalize 80% -> 99%
+                overall_pct = raw_pct * 80.0
+                stage_text = "步驟 1/2：正在下載音訊串流..."
+            elif idx <= 1:
+                # First stream (video): 0% -> 70%
+                overall_pct = raw_pct * 70.0
+                stage_text = "步驟 1/3：正在下載影片串流..."
+            else:
+                # Second stream (audio): 70% -> 85%
+                overall_pct = 70.0 + raw_pct * 15.0
+                stage_text = "步驟 2/3：正在下載音訊串流..."
+
             update_job(
                 job_id,
                 status="downloading",
-                stage="正在下載媒體串流...",
-                percent=round(min(pct, 99.0), 1),
-                speed=speed,
-                eta=eta,
+                stage=stage_text,
+                percent=round(min(overall_pct, 85.0), 1),
+                speed=d.get("speed"),
+                eta=d.get("eta"),
             )
         elif status == "finished":
-            update_job(
-                job_id,
-                status="merging",
-                stage="下載完成，正在處理檔案封裝...",
-                percent=99.0,
-                speed=None,
-                eta=0,
-            )
+            fsize = d.get("total_bytes") or d.get("downloaded_bytes") or 0
+            if not fsize and filename and Path(filename).exists():
+                fsize = Path(filename).stat().st_size
+            stream_state["completed_bytes"] += int(fsize)
+
+            if is_audio_only:
+                update_job(
+                    job_id,
+                    status="merging",
+                    stage="步驟 2/2：正在封裝 / 轉檔音訊...",
+                    percent=80.0,
+                    speed=None,
+                    eta=None,
+                    merge_started_at=time.time(),
+                    expected_merge_bytes=stream_state["completed_bytes"],
+                    input_files=list(stream_state["input_files"]),
+                )
+            elif idx <= 1:
+                update_job(
+                    job_id,
+                    status="downloading",
+                    stage="步驟 1/3 完成，準備下載音訊串流...",
+                    percent=70.0,
+                    speed=None,
+                    eta=None,
+                )
+            else:
+                update_job(
+                    job_id,
+                    status="merging",
+                    stage="步驟 3/3：正在合併高畫質影音軌（FFmpeg）...",
+                    percent=85.0,
+                    speed=None,
+                    eta=None,
+                    merge_started_at=time.time(),
+                    expected_merge_bytes=stream_state["completed_bytes"],
+                    input_files=list(stream_state["input_files"]),
+                )
 
     def postprocessor_hook(d: Dict[str, Any]) -> None:
         if cancel_event.is_set():
@@ -371,8 +432,14 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
             update_job(
                 job_id,
                 status="merging",
-                stage="正在合併高畫質影音軌...",
-                percent=99.5,
+                stage=(
+                    "步驟 2/2：正在轉檔為 MP3（FFmpeg）..."
+                    if is_audio_only
+                    else "步驟 3/3：正在合併高畫質影音軌（FFmpeg）..."
+                ),
+                merge_started_at=time.time(),
+                expected_merge_bytes=max(stream_state["completed_bytes"], 1),
+                input_files=list(stream_state["input_files"]),
             )
 
     outtmpl = str(job_dir / "%(title).100s.%(ext)s")
@@ -559,13 +626,48 @@ async def stream_progress(job_id: str, request: Request):
                 if not job:
                     yield f"data: {json.dumps({'status': 'error', 'error': '任務已過期'})}\n\n"
                     break
+
+                pct = float(job["percent"] or 0.0)
+                merge_elapsed = None
+                if job["status"] == "merging":
+                    started = job.get("merge_started_at")
+                    if started:
+                        merge_elapsed = int(max(0, time.time() - started))
+                    base_pct = max(pct, 80.0)
+                    expected = job.get("expected_merge_bytes") or 0
+                    job_dir_str = job.get("job_dir")
+                    input_names = set(job.get("input_files") or [])
+                    ratio = 0.0
+                    if job_dir_str and expected > 0:
+                        jdir = Path(job_dir_str)
+                        if jdir.exists():
+                            out_sizes = [
+                                p.stat().st_size
+                                for p in jdir.iterdir()
+                                if p.is_file()
+                                and p.name not in input_names
+                                and not p.name.endswith(".part")
+                            ]
+                            if out_sizes:
+                                ratio = min(1.0, max(out_sizes) / expected)
+                    # Blend real output size ratio with gentle time-based floor so it never looks frozen
+                    if ratio > 0:
+                        merge_pct = base_pct + ratio * (99.0 - base_pct)
+                    elif merge_elapsed is not None:
+                        # Asymptotic approach toward 98% if output filename hasn't appeared yet
+                        merge_pct = base_pct + (98.0 - base_pct) * (1.0 - (1.0 / (1.0 + merge_elapsed / 15.0)))
+                    else:
+                        merge_pct = base_pct
+                    pct = round(min(99.0, max(pct, merge_pct)), 1)
+
                 payload = {
                     "job_id": job["job_id"],
                     "status": job["status"],
                     "stage": job["stage"],
-                    "percent": job["percent"],
+                    "percent": pct,
                     "speed": job["speed"],
                     "eta": job["eta"],
+                    "merge_elapsed": merge_elapsed,
                     "filename": job["filename"],
                     "filesize": job["filesize"],
                     "error": job["error"],
@@ -575,7 +677,7 @@ async def stream_progress(job_id: str, request: Request):
 
             if payload["status"] in ("ready", "error", "cancelled"):
                 break
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.3)
 
     return StreamingResponse(
         event_generator(),
