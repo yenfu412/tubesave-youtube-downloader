@@ -111,7 +111,10 @@
         <div id="progressPanel" class="progress-panel hidden">
           <div class="progress-top">
             <span id="progressStage" class="progress-stage">準備下載…</span>
-            <span id="progressPercent" class="progress-percent">0%</span>
+            <div class="progress-actions">
+              <span id="progressPercent" class="progress-percent">0%</span>
+              <button type="button" id="cancelBtn" class="cancel-btn hidden">中斷下載</button>
+            </div>
           </div>
           <div class="progress-track">
             <div id="progressBar" class="progress-fill" style="width: 0%"></div>
