@@ -248,15 +248,25 @@
     }
   }
 
-  function setProgressUI({ stage, percent, speed, eta }) {
+  function setProgressUI({ status, stage, percent, speed, eta, merge_elapsed }) {
     progressPanel.classList.remove("hidden");
     progressStage.textContent = stage || "處理中…";
     const pct = Math.max(0, Math.min(100, Number(percent || 0)));
     progressPercent.textContent = `${pct.toFixed(pct === 100 ? 0 : 1)}%`;
     progressBar.style.width = `${pct}%`;
-    progressSpeed.textContent = speed ? `速度 ${formatBytes(speed)}/s` : "";
-    progressEta.textContent =
-      eta !== null && eta !== undefined && eta > 0 ? `預估剩餘 ${eta} 秒` : "";
+    progressBar.classList.toggle("merging", status === "merging");
+
+    if (status === "merging") {
+      progressSpeed.textContent = "FFmpeg 正在封裝合併，請稍候…";
+      progressEta.textContent =
+        merge_elapsed !== null && merge_elapsed !== undefined
+          ? `已處理 ${merge_elapsed} 秒`
+          : "";
+    } else {
+      progressSpeed.textContent = speed ? `速度 ${formatBytes(speed)}/s` : "";
+      progressEta.textContent =
+        eta !== null && eta !== undefined && eta > 0 ? `預估剩餘 ${eta} 秒` : "";
+    }
   }
 
   async function saveCompletedFile(jobId, fileHandle, fallbackName, filesize) {
