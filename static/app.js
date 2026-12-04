@@ -33,6 +33,10 @@
   const progressSpeed = document.getElementById("progressSpeed");
   const progressEta = document.getElementById("progressEta");
 
+  const readyPanel = document.getElementById("readyPanel");
+  const readyFileMeta = document.getElementById("readyFileMeta");
+  const directDownloadLink = document.getElementById("directDownloadLink");
+
   const saveModeText = document.getElementById("saveModeText");
   const downloadBtn = document.getElementById("downloadBtn");
   const downloadBtnText = document.getElementById("downloadBtnText");
@@ -209,6 +213,7 @@
     videoLink.href = data.webpage_url || "#";
 
     progressPanel.classList.add("hidden");
+    readyPanel.classList.add("hidden");
     resultSection.classList.remove("hidden");
     renderFormats();
   }
@@ -250,8 +255,14 @@
       eta !== null && eta !== undefined && eta > 0 ? `預估剩餘 ${eta} 秒` : "";
   }
 
-  async function saveCompletedFile(jobId, fileHandle, fallbackName) {
+  async function saveCompletedFile(jobId, fileHandle, fallbackName, filesize) {
     const fileUrl = `/api/file/${jobId}`;
+
+    // Always expose a direct clickable download link as reliable fallback
+    directDownloadLink.href = fileUrl;
+    directDownloadLink.setAttribute("download", fallbackName || "");
+    readyFileMeta.textContent = `${fallbackName || "video"}${filesize ? ` · ${formatBytes(filesize)}` : ""}`;
+    readyPanel.classList.remove("hidden");
 
     if (fileHandle) {
       setProgressUI({
@@ -277,17 +288,12 @@
       return;
     }
 
-    // Standard browser download fallback
-    const a = document.createElement("a");
-    a.href = fileUrl;
-    a.download = fallbackName || "";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    // Standard browser download: navigate directly to attachment endpoint
     setProgressUI({
-      stage: "已開始傳送檔案至瀏覽器下載！",
+      stage: "已觸發瀏覽器下載（若未自動跳出，請點下方綠色「儲存到電腦」按鈕）",
       percent: 100,
     });
+    window.location.assign(fileUrl);
   }
 
   async function startDownload() {
@@ -369,6 +375,7 @@
 
     isDownloading = true;
     downloadBtn.disabled = true;
+    readyPanel.classList.add("hidden");
     setProgressUI({ stage: "正在建立下載任務…", percent: 0 });
 
     try {
@@ -400,7 +407,8 @@
               await saveCompletedFile(
                 jobId,
                 fileHandle,
-                payload.filename || suggestedName
+                payload.filename || suggestedName,
+                payload.filesize
               );
               resolve();
             } catch (saveErr) {
