@@ -48,6 +48,11 @@ app.add_middleware(
 executor = ThreadPoolExecutor(max_workers=4)
 jobs_lock = threading.Lock()
 jobs: Dict[str, Dict[str, Any]] = {}
+job_cancel_events: Dict[str, threading.Event] = {}
+
+
+class DownloadCancelledError(Exception):
+    pass
 
 YOUTUBE_URL_RE = re.compile(
     r"^(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/.+",
@@ -298,6 +303,7 @@ def cleanup_old_jobs(max_age_seconds: int = 1800) -> None:
                 to_remove.append((jid, data.get("job_dir")))
         for jid, _ in to_remove:
             jobs.pop(jid, None)
+            job_cancel_events.pop(jid, None)
     for _, job_dir in to_remove:
         if job_dir and Path(job_dir).exists():
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -313,6 +319,13 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
         )
         return
 
+    with jobs_lock:
+        cancel_event = job_cancel_events.get(job_id) or threading.Event()
+
+    if cancel_event.is_set():
+        update_job(job_id, status="cancelled", stage="已中斷下載", speed=None, eta=None)
+        return
+
     job_dir = DOWNLOAD_ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     update_job(
@@ -324,6 +337,8 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
     )
 
     def progress_hook(d: Dict[str, Any]) -> None:
+        if cancel_event.is_set():
+            raise DownloadCancelledError("使用者已中斷下載")
         status = d.get("status")
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -350,6 +365,8 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
             )
 
     def postprocessor_hook(d: Dict[str, Any]) -> None:
+        if cancel_event.is_set():
+            raise DownloadCancelledError("使用者已中斷下載")
         if d.get("status") == "started":
             update_job(
                 job_id,
@@ -387,6 +404,9 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
             info = ydl.extract_info(req.url, download=True)
             title = info.get("title") or "youtube_video"
 
+        if cancel_event.is_set():
+            raise DownloadCancelledError("使用者已中斷下載")
+
         files = [
             p
             for p in job_dir.iterdir()
@@ -410,7 +430,28 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
             filename=clean_name,
             filesize=output_file.stat().st_size,
         )
+    except DownloadCancelledError:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        update_job(
+            job_id,
+            status="cancelled",
+            stage="已中斷下載",
+            speed=None,
+            eta=None,
+            error=None,
+        )
     except Exception as exc:
+        if cancel_event.is_set():
+            shutil.rmtree(job_dir, ignore_errors=True)
+            update_job(
+                job_id,
+                status="cancelled",
+                stage="已中斷下載",
+                speed=None,
+                eta=None,
+                error=None,
+            )
+            return
         msg = re.sub(r"\x1b\[[0-9;]*m", "", str(exc))
         update_job(
             job_id,
@@ -469,6 +510,7 @@ async def start_download(req: DownloadRequest) -> Dict[str, Any]:
 
     job_id = uuid.uuid4().hex[:12]
     with jobs_lock:
+        job_cancel_events[job_id] = threading.Event()
         jobs[job_id] = {
             "job_id": job_id,
             "status": "queued",
@@ -485,6 +527,21 @@ async def start_download(req: DownloadRequest) -> Dict[str, Any]:
 
     executor.submit(run_download_job, job_id, req)
     return {"job_id": job_id}
+
+
+@app.post("/api/cancel/{job_id}")
+async def cancel_download(job_id: str) -> Dict[str, Any]:
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="找不到此下載任務")
+        ev = job_cancel_events.get(job_id)
+        if ev:
+            ev.set()
+        if job["status"] in ("queued", "downloading", "merging"):
+            job["stage"] = "正在中斷下載..."
+            job["updated_at"] = time.time()
+    return {"status": "cancelling", "job_id": job_id}
 
 
 @app.get("/api/progress/{job_id}")
@@ -516,7 +573,7 @@ async def stream_progress(job_id: str, request: Request):
 
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-            if payload["status"] in ("ready", "error"):
+            if payload["status"] in ("ready", "error", "cancelled"):
                 break
             await asyncio.sleep(0.25)
 
