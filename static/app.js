@@ -1,4 +1,15 @@
 (() => {
+  const authGate = document.getElementById("authGate");
+  const appShell = document.getElementById("appShell");
+  const loginForm = document.getElementById("loginForm");
+  const loginPassword = document.getElementById("loginPassword");
+  const togglePwBtn = document.getElementById("togglePwBtn");
+  const rememberCheckbox = document.getElementById("rememberCheckbox");
+  const loginError = document.getElementById("loginError");
+  const loginErrorText = document.getElementById("loginErrorText");
+  const loginBtn = document.getElementById("loginBtn");
+  const logoutBtn = document.getElementById("logoutBtn");
+
   const parseForm = document.getElementById("parseForm");
   const urlInput = document.getElementById("urlInput");
   const pasteBtn = document.getElementById("pasteBtn");
@@ -117,10 +128,31 @@
     clearBtn.classList.toggle("hidden", urlInput.value.trim().length === 0);
   }
 
+  function showAuthGate() {
+    appShell.classList.add("hidden");
+    authGate.classList.remove("hidden");
+    loginError.classList.add("hidden");
+    loginPassword.value = "";
+    setTimeout(() => loginPassword.focus(), 50);
+  }
+
+  function showAppShell(authEnabled) {
+    authGate.classList.add("hidden");
+    appShell.classList.remove("hidden");
+    logoutBtn.classList.toggle("hidden", !authEnabled);
+  }
+
   async function checkHealth() {
     try {
       const res = await fetch("/api/health");
       const data = await res.json();
+
+      if (data.auth_enabled && !data.authenticated) {
+        showAuthGate();
+      } else {
+        showAppShell(Boolean(data.auth_enabled));
+      }
+
       if (data.yt_dlp_installed && data.ffmpeg) {
         ffmpegBadge.textContent = "已就緒 · 支援 4K / MP3 合併";
         ffmpegBadge.classList.add("ready");
@@ -131,9 +163,58 @@
         offlineNotice.classList.remove("hidden");
       }
     } catch {
+      showAppShell(false);
       ffmpegBadge.textContent = "無法連線至本機服務";
     }
   }
+
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const password = loginPassword.value;
+    if (!password) return;
+
+    loginBtn.disabled = true;
+    loginBtn.textContent = "驗證中…";
+    loginError.classList.add("hidden");
+
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          password,
+          remember: rememberCheckbox.checked,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "密碼錯誤，請再試一次");
+      }
+      showAppShell(true);
+    } catch (err) {
+      loginErrorText.textContent = err.message || "密碼驗證失敗";
+      loginError.classList.remove("hidden");
+      loginPassword.select();
+    } finally {
+      loginBtn.disabled = false;
+      loginBtn.textContent = "進入網站";
+    }
+  });
+
+  togglePwBtn.addEventListener("click", () => {
+    const isPassword = loginPassword.type === "password";
+    loginPassword.type = isPassword ? "text" : "password";
+    loginPassword.focus();
+  });
+
+  logoutBtn.addEventListener("click", async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
+    showAuthGate();
+  });
 
   function renderFormats() {
     if (!currentVideo) return;
@@ -236,6 +317,10 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: url.trim() }),
       });
+      if (res.status === 401) {
+        showAuthGate();
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.detail || "無法解析此影片網址");
