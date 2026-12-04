@@ -1,0 +1,575 @@
+import asyncio
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    import yt_dlp
+
+    HAS_YT_DLP = True
+    YT_DLP_VERSION = yt_dlp.version.__version__
+except ImportError:
+    yt_dlp = None  # type: ignore
+    HAS_YT_DLP = False
+    YT_DLP_VERSION = None
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DOWNLOAD_ROOT = Path(tempfile.gettempdir()) / "yt_downloader_jobs"
+DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+
+HAS_FFMPEG = shutil.which("ffmpeg") is not None
+
+app = FastAPI(title="TubeSave — YouTube 影片下載器")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-Suggested-Filename"],
+)
+
+executor = ThreadPoolExecutor(max_workers=4)
+jobs_lock = threading.Lock()
+jobs: Dict[str, Dict[str, Any]] = {}
+
+YOUTUBE_URL_RE = re.compile(
+    r"^(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/.+",
+    re.IGNORECASE,
+)
+
+
+class InfoRequest(BaseModel):
+    url: str
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    format_id: str
+    mode: str = "video"  # "video" or "audio"
+    audio_format: Optional[str] = "mp3"  # "mp3" or "m4a"
+    audio_bitrate: Optional[str] = "192"
+
+
+def is_valid_youtube_url(url: str) -> bool:
+    return bool(YOUTUBE_URL_RE.match(url.strip()))
+
+
+def sanitize_filename(name: str, max_len: int = 120) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" .")
+    if not cleaned:
+        cleaned = "youtube_video"
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" .")
+    return cleaned
+
+
+def format_quality_tag(height: int) -> str:
+    if height >= 2160:
+        return "4K Ultra HD"
+    if height >= 1440:
+        return "2K QHD"
+    if height >= 1080:
+        return "Full HD"
+    if height >= 720:
+        return "HD"
+    if height >= 480:
+        return "SD"
+    return "低畫質"
+
+
+def estimate_filesize(fmt: Dict[str, Any], duration: Optional[float]) -> Optional[int]:
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    if size:
+        return int(size)
+    tbr = fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr")
+    if tbr and duration:
+        return int((tbr * 1000 / 8) * duration)
+    return None
+
+
+def extract_video_info(url: str) -> Dict[str, Any]:
+    if not HAS_YT_DLP or yt_dlp is None:
+        raise RuntimeError(
+            "伺服器尚未安裝 yt-dlp 套件。請在您的電腦執行 pip install -r requirements.txt 後再試。"
+        )
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not info:
+        raise ValueError("無法解析此影片資訊")
+
+    duration = info.get("duration")
+    raw_formats = info.get("formats") or []
+
+    # Find best audio stream for size estimation
+    audio_streams = [
+        f
+        for f in raw_formats
+        if f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+    ]
+    best_audio = None
+    if audio_streams:
+        audio_streams.sort(
+            key=lambda f: (
+                1 if f.get("ext") == "m4a" else 0,
+                f.get("abr") or f.get("tbr") or 0,
+            ),
+            reverse=True,
+        )
+        best_audio = audio_streams[0]
+
+    best_audio_size = (
+        estimate_filesize(best_audio, duration) if best_audio else None
+    )
+
+    # Collect video formats grouped by resolution height
+    video_by_height: Dict[int, Dict[str, Any]] = {}
+
+    for f in raw_formats:
+        vcodec = f.get("vcodec")
+        height = f.get("height")
+        if not height or vcodec in (None, "none"):
+            continue
+        if height < 144:
+            continue
+
+        has_audio = f.get("acodec") not in (None, "none")
+        if not HAS_FFMPEG and not has_audio:
+            continue
+
+        fps = int(round(f.get("fps") or 30))
+        ext = f.get("ext") or "mp4"
+        is_h264 = "avc" in (vcodec or "").lower()
+        v_size = estimate_filesize(f, duration)
+        total_size = None
+        if v_size is not None:
+            total_size = v_size if has_audio else (v_size + (best_audio_size or 0))
+
+        score = (
+            1 if (ext == "mp4" and is_h264) else 0,
+            1 if ext == "mp4" else 0,
+            fps,
+            f.get("tbr") or f.get("vbr") or 0,
+        )
+
+        existing = video_by_height.get(height)
+        if existing is None or score > existing["_score"]:
+            if HAS_FFMPEG:
+                if has_audio:
+                    fmt_spec = f.get("format_id")
+                else:
+                    fmt_spec = (
+                        f"bestvideo[height={height}][ext=mp4]+bestaudio[ext=m4a]/"
+                        f"bestvideo[height={height}]+bestaudio/"
+                        f"best[height<={height}]"
+                    )
+            else:
+                fmt_spec = f.get("format_id")
+
+            codec_label = (
+                "H.264"
+                if is_h264
+                else (
+                    "VP9"
+                    if "vp9" in (vcodec or "").lower()
+                    else (
+                        "AV1"
+                        if "av01" in (vcodec or "").lower()
+                        else ext.upper()
+                    )
+                )
+            )
+
+            video_by_height[height] = {
+                "_score": score,
+                "format_id": fmt_spec,
+                "height": height,
+                "label": f"{height}p" + (f"{fps}" if fps >= 50 else ""),
+                "quality_tag": format_quality_tag(height),
+                "fps": fps,
+                "ext": "mp4" if HAS_FFMPEG else ext,
+                "codec": codec_label,
+                "filesize": total_size,
+                "needs_merge": not has_audio,
+            }
+
+    video_formats = sorted(
+        (
+            {k: v for k, v in item.items() if k != "_score"}
+            for item in video_by_height.values()
+        ),
+        key=lambda x: x["height"],
+        reverse=True,
+    )
+
+    audio_formats: List[Dict[str, Any]] = []
+    if HAS_FFMPEG:
+        est_320 = int((320 * 1000 / 8) * duration) if duration else None
+        est_192 = int((192 * 1000 / 8) * duration) if duration else None
+        audio_formats.append(
+            {
+                "format_id": "bestaudio/best",
+                "label": "MP3 320 kbps",
+                "quality_tag": "極致音質",
+                "ext": "mp3",
+                "bitrate": "320",
+                "filesize": est_320,
+            }
+        )
+        audio_formats.append(
+            {
+                "format_id": "bestaudio/best",
+                "label": "MP3 192 kbps",
+                "quality_tag": "標準音質",
+                "ext": "mp3",
+                "bitrate": "192",
+                "filesize": est_192,
+            }
+        )
+
+    audio_formats.append(
+        {
+            "format_id": "bestaudio[ext=m4a]/bestaudio",
+            "label": "M4A 原始音軌",
+            "quality_tag": "快速無損封裝",
+            "ext": "m4a",
+            "bitrate": "0",
+            "filesize": best_audio_size,
+        }
+    )
+
+    thumbnail = info.get("thumbnail")
+    if not thumbnail and info.get("thumbnails"):
+        thumbnail = info["thumbnails"][-1].get("url")
+
+    return {
+        "id": info.get("id"),
+        "title": info.get("title") or "未命名影片",
+        "uploader": info.get("uploader") or info.get("channel") or "未知頻道",
+        "duration": duration,
+        "duration_string": info.get("duration_string") or "",
+        "view_count": info.get("view_count"),
+        "thumbnail": thumbnail,
+        "webpage_url": info.get("webpage_url") or url,
+        "has_ffmpeg": HAS_FFMPEG,
+        "video_formats": video_formats,
+        "audio_formats": audio_formats,
+    }
+
+
+def update_job(job_id: str, **kwargs: Any) -> None:
+    with jobs_lock:
+        if job_id in jobs:
+            jobs[job_id].update(kwargs)
+            jobs[job_id]["updated_at"] = time.time()
+
+
+def cleanup_old_jobs(max_age_seconds: int = 1800) -> None:
+    now = time.time()
+    to_remove = []
+    with jobs_lock:
+        for jid, data in list(jobs.items()):
+            if now - data.get("updated_at", now) > max_age_seconds:
+                to_remove.append((jid, data.get("job_dir")))
+        for jid, _ in to_remove:
+            jobs.pop(jid, None)
+    for _, job_dir in to_remove:
+        if job_dir and Path(job_dir).exists():
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def run_download_job(job_id: str, req: DownloadRequest) -> None:
+    if not HAS_YT_DLP or yt_dlp is None:
+        update_job(
+            job_id,
+            status="error",
+            stage="下載失敗",
+            error="伺服器尚未安裝 yt-dlp 套件，請先執行 pip install -r requirements.txt。",
+        )
+        return
+
+    job_dir = DOWNLOAD_ROOT / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    update_job(
+        job_id,
+        status="downloading",
+        stage="正在連線至 YouTube...",
+        percent=0.0,
+        job_dir=str(job_dir),
+    )
+
+    def progress_hook(d: Dict[str, Any]) -> None:
+        status = d.get("status")
+        if status == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            pct = (downloaded / total * 100.0) if total > 0 else 0.0
+            speed = d.get("speed")
+            eta = d.get("eta")
+            update_job(
+                job_id,
+                status="downloading",
+                stage="正在下載媒體串流...",
+                percent=round(min(pct, 99.0), 1),
+                speed=speed,
+                eta=eta,
+            )
+        elif status == "finished":
+            update_job(
+                job_id,
+                status="merging",
+                stage="下載完成，正在處理檔案封裝...",
+                percent=99.0,
+                speed=None,
+                eta=0,
+            )
+
+    def postprocessor_hook(d: Dict[str, Any]) -> None:
+        if d.get("status") == "started":
+            update_job(
+                job_id,
+                status="merging",
+                stage="正在合併高畫質影音軌...",
+                percent=99.5,
+            )
+
+    outtmpl = str(job_dir / "%(title).100s.%(ext)s")
+    ydl_opts: Dict[str, Any] = {
+        "format": req.format_id,
+        "outtmpl": outtmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [progress_hook],
+        "postprocessor_hooks": [postprocessor_hook],
+    }
+
+    if req.mode == "audio":
+        if req.audio_format == "mp3" and HAS_FFMPEG:
+            ydl_opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": req.audio_bitrate or "192",
+                }
+            ]
+    else:
+        if HAS_FFMPEG:
+            ydl_opts["merge_output_format"] = "mp4"
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(req.url, download=True)
+            title = info.get("title") or "youtube_video"
+
+        files = [
+            p
+            for p in job_dir.iterdir()
+            if p.is_file() and not p.name.endswith(".part")
+        ]
+        if not files:
+            raise RuntimeError("下載完成但找不到輸出檔案")
+
+        output_file = max(files, key=lambda p: p.stat().st_size)
+        ext = output_file.suffix.lstrip(".") or (
+            "mp3" if req.mode == "audio" else "mp4"
+        )
+        clean_name = f"{sanitize_filename(title)}.{ext}"
+
+        update_job(
+            job_id,
+            status="ready",
+            stage="準備完成，正在儲存至電腦...",
+            percent=100.0,
+            filepath=str(output_file),
+            filename=clean_name,
+            filesize=output_file.stat().st_size,
+        )
+    except Exception as exc:
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(exc))
+        update_job(
+            job_id,
+            status="error",
+            stage="下載失敗",
+            error=msg,
+        )
+
+
+@app.get("/api/health")
+async def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "ffmpeg": HAS_FFMPEG,
+        "yt_dlp_installed": HAS_YT_DLP,
+        "yt_dlp_version": YT_DLP_VERSION,
+    }
+
+
+@app.post("/api/info")
+async def get_info(req: InfoRequest) -> Dict[str, Any]:
+    url = req.url.strip()
+    if not url or not is_valid_youtube_url(url):
+        raise HTTPException(
+            status_code=400,
+            detail="請輸入有效的 YouTube 影片網址（例如 https://www.youtube.com/watch?v=... 或 https://youtu.be/...）",
+        )
+
+    if not HAS_YT_DLP:
+        raise HTTPException(
+            status_code=503,
+            detail="目前環境尚未安裝 yt-dlp（離線預覽模式）。將專案下載至您的電腦並執行啟動腳本後，即可直接解析並下載任何 YouTube 影片。",
+        )
+
+    loop = asyncio.get_running_loop()
+    try:
+        data = await loop.run_in_executor(executor, extract_video_info, url)
+        return data
+    except Exception as exc:
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(exc))
+        raise HTTPException(status_code=400, detail=f"無法讀取影片資訊：{msg}")
+
+
+@app.post("/api/download")
+async def start_download(req: DownloadRequest) -> Dict[str, Any]:
+    cleanup_old_jobs()
+    url = req.url.strip()
+    if not url or not is_valid_youtube_url(url):
+        raise HTTPException(status_code=400, detail="請提供有效的 YouTube 網址")
+
+    if not HAS_YT_DLP:
+        raise HTTPException(
+            status_code=503,
+            detail="目前為離線預覽環境，請在您的電腦安裝 yt-dlp 後執行即可實際下載。",
+        )
+
+    job_id = uuid.uuid4().hex[:12]
+    with jobs_lock:
+        jobs[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "排隊準備中...",
+            "percent": 0.0,
+            "speed": None,
+            "eta": None,
+            "filename": None,
+            "filepath": None,
+            "filesize": None,
+            "error": None,
+            "updated_at": time.time(),
+        }
+
+    executor.submit(run_download_job, job_id, req)
+    return {"job_id": job_id}
+
+
+@app.get("/api/progress/{job_id}")
+async def stream_progress(job_id: str, request: Request):
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="找不到此下載任務")
+
+    async def event_generator():
+        while True:
+            if await request.is_disconnected():
+                break
+            with jobs_lock:
+                job = jobs.get(job_id)
+                if not job:
+                    yield f"data: {json.dumps({'status': 'error', 'error': '任務已過期'})}\n\n"
+                    break
+                payload = {
+                    "job_id": job["job_id"],
+                    "status": job["status"],
+                    "stage": job["stage"],
+                    "percent": job["percent"],
+                    "speed": job["speed"],
+                    "eta": job["eta"],
+                    "filename": job["filename"],
+                    "filesize": job["filesize"],
+                    "error": job["error"],
+                }
+
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+            if payload["status"] in ("ready", "error"):
+                break
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/file/{job_id}")
+async def download_file(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="檔案已過期或不存在")
+        if job["status"] != "ready" or not job.get("filepath"):
+            raise HTTPException(status_code=409, detail="檔案尚未準備完成")
+        filepath = Path(job["filepath"])
+        filename = job["filename"] or filepath.name
+
+    if not filepath.exists():
+        raise HTTPException(status_code=404, detail="暫存檔案已遺失，請重新下載")
+
+    encoded_name = urllib.parse.quote(filename)
+    ascii_fallback = re.sub(r"[^\x20-\x7E]", "_", filename)
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+        "X-Suggested-Filename": encoded_name,
+    }
+    return FileResponse(
+        path=str(filepath),
+        media_type="application/octet-stream",
+        headers=headers,
+    )
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    index_path = STATIC_DIR / "index.html"
+    return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
