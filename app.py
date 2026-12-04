@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -22,9 +24,9 @@ except ImportError:
     HAS_YT_DLP = False
     YT_DLP_VERSION = None
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -34,6 +36,58 @@ DOWNLOAD_ROOT = Path(tempfile.gettempdir()) / "yt_downloader_jobs"
 DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
+
+
+def load_app_password() -> str:
+    env_pw = os.environ.get("APP_PASSWORD", "").strip()
+    if env_pw:
+        return env_pw
+    env_file = BASE_DIR / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("APP_PASSWORD="):
+                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    return ""
+
+
+APP_PASSWORD = load_app_password()
+AUTH_COOKIE_NAME = "tubesave_session"
+REMEMBER_MAX_AGE = 30 * 24 * 60 * 60  # 30 days
+
+
+def _make_session_token(password: str, expiry: int) -> str:
+    msg = f"tubesave-auth:{expiry}".encode("utf-8")
+    key = hashlib.sha256(f"tubesave-key:{password}".encode("utf-8")).digest()
+    sig = hmac.new(key, msg, hashlib.sha256).hexdigest()
+    return f"{expiry}.{sig}"
+
+
+def is_authenticated_request(request: Request) -> bool:
+    if not APP_PASSWORD:
+        return True
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+    if not token or "." not in token:
+        return False
+    exp_str, sig = token.split(".", 1)
+    try:
+        expiry = int(exp_str)
+    except ValueError:
+        return False
+    if expiry < int(time.time()):
+        return False
+    expected = _make_session_token(APP_PASSWORD, expiry).split(".", 1)[1]
+    return hmac.compare_digest(sig, expected)
+
+
+def require_auth(request: Request) -> None:
+    if not is_authenticated_request(request):
+        raise HTTPException(status_code=401, detail="請先輸入密碼登入")
+
 
 app = FastAPI(title="TubeSave — YouTube 影片下載器")
 
@@ -54,10 +108,16 @@ job_cancel_events: Dict[str, threading.Event] = {}
 class DownloadCancelledError(Exception):
     pass
 
+
 YOUTUBE_URL_RE = re.compile(
     r"^(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/.+",
     re.IGNORECASE,
 )
+
+
+class LoginRequest(BaseModel):
+    password: str
+    remember: bool = True
 
 
 class InfoRequest(BaseModel):
@@ -528,17 +588,59 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
         )
 
 
+@app.get("/api/auth/status")
+async def auth_status(request: Request) -> Dict[str, Any]:
+    return {
+        "auth_enabled": bool(APP_PASSWORD),
+        "authenticated": is_authenticated_request(request),
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: LoginRequest):
+    if not APP_PASSWORD:
+        return {"ok": True, "auth_enabled": False}
+    if not hmac.compare_digest(req.password, APP_PASSWORD):
+        raise HTTPException(status_code=401, detail="密碼錯誤，請重新輸入")
+
+    max_age = REMEMBER_MAX_AGE if req.remember else 12 * 60 * 60
+    expiry = int(time.time()) + max_age
+    token = _make_session_token(APP_PASSWORD, expiry)
+
+    response = JSONResponse({"ok": True, "remember": req.remember})
+    cookie_kwargs: Dict[str, Any] = {
+        "key": AUTH_COOKIE_NAME,
+        "value": token,
+        "httponly": True,
+        "samesite": "lax",
+        "path": "/",
+    }
+    if req.remember:
+        cookie_kwargs["max_age"] = REMEMBER_MAX_AGE
+    response.set_cookie(**cookie_kwargs)
+    return response
+
+
+@app.post("/api/auth/logout")
+async def auth_logout():
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return response
+
+
 @app.get("/api/health")
-async def health() -> Dict[str, Any]:
+async def health(request: Request) -> Dict[str, Any]:
     return {
         "status": "ok",
         "ffmpeg": HAS_FFMPEG,
         "yt_dlp_installed": HAS_YT_DLP,
         "yt_dlp_version": YT_DLP_VERSION,
+        "auth_enabled": bool(APP_PASSWORD),
+        "authenticated": is_authenticated_request(request),
     }
 
 
-@app.post("/api/info")
+@app.post("/api/info", dependencies=[Depends(require_auth)])
 async def get_info(req: InfoRequest) -> Dict[str, Any]:
     url = req.url.strip()
     if not url or not is_valid_youtube_url(url):
@@ -562,7 +664,7 @@ async def get_info(req: InfoRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"無法讀取影片資訊：{msg}")
 
 
-@app.post("/api/download")
+@app.post("/api/download", dependencies=[Depends(require_auth)])
 async def start_download(req: DownloadRequest) -> Dict[str, Any]:
     cleanup_old_jobs()
     url = req.url.strip()
@@ -596,7 +698,7 @@ async def start_download(req: DownloadRequest) -> Dict[str, Any]:
     return {"job_id": job_id}
 
 
-@app.post("/api/cancel/{job_id}")
+@app.post("/api/cancel/{job_id}", dependencies=[Depends(require_auth)])
 async def cancel_download(job_id: str) -> Dict[str, Any]:
     with jobs_lock:
         job = jobs.get(job_id)
@@ -611,7 +713,7 @@ async def cancel_download(job_id: str) -> Dict[str, Any]:
     return {"status": "cancelling", "job_id": job_id}
 
 
-@app.get("/api/progress/{job_id}")
+@app.get("/api/progress/{job_id}", dependencies=[Depends(require_auth)])
 async def stream_progress(job_id: str, request: Request):
     with jobs_lock:
         if job_id not in jobs:
@@ -690,7 +792,7 @@ async def stream_progress(job_id: str, request: Request):
     )
 
 
-@app.get("/api/file/{job_id}")
+@app.get("/api/file/{job_id}", dependencies=[Depends(require_auth)])
 async def download_file(job_id: str):
     with jobs_lock:
         job = jobs.get(job_id)
