@@ -9,6 +9,12 @@
   const loginErrorText = document.getElementById("loginErrorText");
   const loginBtn = document.getElementById("loginBtn");
   const logoutBtn = document.getElementById("logoutBtn");
+  const checkUpdateBtn = document.getElementById("checkUpdateBtn");
+  const restartBtn = document.getElementById("restartBtn");
+  const systemBanner = document.getElementById("systemBanner");
+  const systemBannerText = document.getElementById("systemBannerText");
+  const applyUpdateBtn = document.getElementById("applyUpdateBtn");
+  const closeSystemBannerBtn = document.getElementById("closeSystemBannerBtn");
 
   const parseForm = document.getElementById("parseForm");
   const urlInput = document.getElementById("urlInput");
@@ -214,6 +220,141 @@
       // ignore
     }
     showAuthGate();
+  });
+
+  function showSystemBanner(message, showUpdateAction = false) {
+    systemBannerText.textContent = message;
+    applyUpdateBtn.classList.toggle("hidden", !showUpdateAction);
+    applyUpdateBtn.disabled = false;
+    applyUpdateBtn.textContent = "立即更新並重啟";
+    systemBanner.classList.remove("hidden");
+  }
+
+  closeSystemBannerBtn.addEventListener("click", () => {
+    systemBanner.classList.add("hidden");
+  });
+
+  async function waitForServerAndReload(label) {
+    showSystemBanner(`${label}，正在等待服務重新啟動…`, false);
+    // Give the backend a moment to exit before polling
+    await new Promise((r) => setTimeout(r, 1400));
+    for (let i = 0; i < 30; i++) {
+      try {
+        const res = await fetch(`/api/health?t=${Date.now()}`, { cache: "no-store" });
+        if (res.ok) {
+          showSystemBanner("服務已重新啟動，正在重新載入頁面…", false);
+          setTimeout(() => window.location.reload(), 400);
+          return;
+        }
+      } catch {
+        // Server still restarting
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    showSystemBanner("服務重啟時間較長，請稍後手動重新整理頁面（F5）。", false);
+    checkUpdateBtn.disabled = false;
+    restartBtn.disabled = false;
+  }
+
+  checkUpdateBtn.addEventListener("click", async () => {
+    checkUpdateBtn.disabled = true;
+    checkUpdateBtn.textContent = "檢查中…";
+    try {
+      const res = await fetch("/api/system/check-update");
+      if (res.status === 401) {
+        showAuthGate();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "檢查更新失敗");
+      }
+
+      if (data.error) {
+        showSystemBanner(data.error, false);
+        return;
+      }
+
+      const tempNote =
+        data.temp_bytes > 0 ? `（目前暫存空間：${formatBytes(data.temp_bytes)}）` : "";
+
+      if (data.update_available) {
+        const parts = [];
+        if (data.web_update_available) {
+          parts.push(`網站新版 v${data.remote_version}`);
+        }
+        if (data.yt_dlp_update_available) {
+          parts.push(`yt-dlp ${data.latest_yt_dlp_version}`);
+        }
+        showSystemBanner(
+          `發現可用更新：${parts.join("、")}（目前網站 v${data.app_version}）${tempNote}`,
+          true
+        );
+      } else {
+        showSystemBanner(
+          `目前已是最新版本（網站 v${data.app_version}${data.yt_dlp_version ? ` · yt-dlp ${data.yt_dlp_version}` : ""}）${tempNote}`,
+          false
+        );
+      }
+    } catch (err) {
+      showSystemBanner(err.message || "無法檢查更新，請稍後再試", false);
+    } finally {
+      checkUpdateBtn.disabled = false;
+      checkUpdateBtn.textContent = "檢查更新";
+    }
+  });
+
+  applyUpdateBtn.addEventListener("click", async () => {
+    applyUpdateBtn.disabled = true;
+    applyUpdateBtn.textContent = "更新中…";
+    checkUpdateBtn.disabled = true;
+    restartBtn.disabled = true;
+    showSystemBanner("正在下載最新版網站檔案並更新 yt-dlp，請勿關閉視窗…", false);
+
+    try {
+      const res = await fetch("/api/system/update", { method: "POST" });
+      if (res.status === 401) {
+        showAuthGate();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "更新失敗");
+      }
+      await waitForServerAndReload("更新完成");
+    } catch (err) {
+      showSystemBanner(err.message || "更新過程發生錯誤", false);
+      checkUpdateBtn.disabled = false;
+      restartBtn.disabled = false;
+    }
+  });
+
+  restartBtn.addEventListener("click", async () => {
+    const confirmed = window.confirm(
+      "確定要重啟整個網站服務嗎？\n這會中斷所有進行中的下載任務並清除暫存檔以釋放空間。"
+    );
+    if (!confirmed) return;
+
+    restartBtn.disabled = true;
+    checkUpdateBtn.disabled = true;
+    showSystemBanner("正在清除暫存檔並重啟網站服務…", false);
+
+    try {
+      const res = await fetch("/api/system/restart", { method: "POST" });
+      if (res.status === 401) {
+        showAuthGate();
+        return;
+      }
+      const data = await res.json();
+      const freedText =
+        data.freed_bytes > 0
+          ? `已釋放 ${formatBytes(data.freed_bytes)} 暫存空間`
+          : "已清除暫存任務";
+      await waitForServerAndReload(freedText);
+    } catch {
+      // Even if connection drops immediately on restart, poll until back up
+      await waitForServerAndReload("已送出重啟指令");
+    }
   });
 
   function renderFormats() {
