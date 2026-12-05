@@ -648,6 +648,7 @@
           mode: currentMode,
           audio_format: chosen.ext || "mp3",
           audio_bitrate: chosen.bitrate || "192",
+          title: currentVideo.title,
         }),
       });
       const data = await res.json();
