@@ -613,7 +613,7 @@
       if (text) {
         urlInput.value = text.trim();
         updateClearButton();
-        if (/youtube\.com|youtu\.be|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com/i.test(text)) {
+        if (/^https?:\/\//i.test(text.trim())) {
           parseUrl(text);
         }
       }
