@@ -5,10 +5,13 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,10 +33,22 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+APP_VERSION = "1.5.0"
+GITHUB_REPO = "yenfu412/tubesave-youtube-downloader"
+GITHUB_BRANCH = "main"
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+VERSION_FILE = BASE_DIR / ".version"
 DOWNLOAD_ROOT = Path(tempfile.gettempdir()) / "yt_downloader_jobs"
 DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+
+# Clean any leftover temp files from previous runs on startup
+for _leftover in DOWNLOAD_ROOT.iterdir():
+    if _leftover.is_dir():
+        shutil.rmtree(_leftover, ignore_errors=True)
+    else:
+        _leftover.unlink(missing_ok=True)
 
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
 
@@ -860,6 +875,195 @@ async def download_file(job_id: str):
         media_type="application/octet-stream",
         headers=headers,
     )
+
+
+def _http_get_json(url: str, timeout: int = 8) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"TubeSave/{APP_VERSION}", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_get_bytes(url: str, timeout: int = 15) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"TubeSave/{APP_VERSION}"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def get_temp_usage_bytes() -> int:
+    total = 0
+    if DOWNLOAD_ROOT.exists():
+        for p in DOWNLOAD_ROOT.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def purge_all_temp_files() -> int:
+    freed = get_temp_usage_bytes()
+    with jobs_lock:
+        for ev in job_cancel_events.values():
+            ev.set()
+        jobs.clear()
+        job_cancel_events.clear()
+    if DOWNLOAD_ROOT.exists():
+        for item in DOWNLOAD_ROOT.iterdir():
+            if item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink(missing_ok=True)
+    return freed
+
+
+def schedule_process_restart(delay: float = 0.6) -> None:
+    def _exit_worker() -> None:
+        time.sleep(delay)
+        os._exit(0)
+
+    threading.Thread(target=_exit_worker, daemon=True).start()
+
+
+def _check_updates_sync() -> Dict[str, Any]:
+    local_sha = VERSION_FILE.read_text(encoding="utf-8").strip() if VERSION_FILE.exists() else ""
+    remote_sha = ""
+    remote_version = APP_VERSION
+    remote_message = ""
+    web_update_available = False
+    check_error = None
+
+    try:
+        commit_data = _http_get_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
+        )
+        remote_sha = (commit_data.get("sha") or "")[:12]
+        remote_message = (commit_data.get("commit", {}).get("message") or "").splitlines()[0]
+
+        # Also check remote APP_VERSION inside app.py
+        ts = int(time.time())
+        raw_app = _http_get_bytes(
+            f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/app.py?t={ts}",
+            timeout=8,
+        ).decode("utf-8", errors="ignore")
+        m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', raw_app, re.MULTILINE)
+        if m:
+            remote_version = m.group(1)
+
+        if remote_version != APP_VERSION:
+            web_update_available = True
+        elif local_sha and remote_sha and local_sha != remote_sha:
+            web_update_available = True
+    except Exception as exc:
+        check_error = f"無法連線檢查網站更新：{exc}"
+
+    latest_yt_dlp = YT_DLP_VERSION
+    yt_dlp_update_available = False
+    if HAS_YT_DLP:
+        try:
+            pypi_data = _http_get_json("https://pypi.org/pypi/yt-dlp/json")
+            latest_yt_dlp = pypi_data.get("info", {}).get("version") or YT_DLP_VERSION
+            if latest_yt_dlp and YT_DLP_VERSION and latest_yt_dlp != YT_DLP_VERSION:
+                yt_dlp_update_available = True
+        except Exception:
+            pass
+
+    return {
+        "app_version": APP_VERSION,
+        "remote_version": remote_version,
+        "local_sha": local_sha,
+        "remote_sha": remote_sha,
+        "remote_message": remote_message,
+        "web_update_available": web_update_available,
+        "yt_dlp_version": YT_DLP_VERSION,
+        "latest_yt_dlp_version": latest_yt_dlp,
+        "yt_dlp_update_available": yt_dlp_update_available,
+        "update_available": web_update_available or yt_dlp_update_available,
+        "temp_bytes": get_temp_usage_bytes(),
+        "error": check_error,
+    }
+
+
+def _apply_update_sync() -> Dict[str, Any]:
+    ts = int(time.time())
+    files_to_update = [
+        "app.py",
+        "static/index.html",
+        "static/style.css",
+        "static/app.js",
+    ]
+    downloaded: Dict[str, bytes] = {}
+    for rel in files_to_update:
+        url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{rel}?t={ts}"
+        data = _http_get_bytes(url, timeout=20)
+        if not data:
+            raise RuntimeError(f"下載 {rel} 失敗（內容為空）")
+        downloaded[rel] = data
+
+    # Write all files atomically after all downloads succeed
+    for rel, data in downloaded.items():
+        target = BASE_DIR / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(target)
+
+    # Record latest commit SHA
+    try:
+        commit_data = _http_get_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
+        )
+        remote_sha = (commit_data.get("sha") or "")[:12]
+        if remote_sha:
+            VERSION_FILE.write_text(remote_sha, encoding="utf-8")
+    except Exception:
+        pass
+
+    # Upgrade yt-dlp in the current Python environment
+    yt_dlp_upgraded = False
+    if HAS_YT_DLP:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "yt-dlp"],
+                check=False,
+                timeout=90,
+            )
+            yt_dlp_upgraded = True
+        except Exception:
+            pass
+
+    freed = purge_all_temp_files()
+    return {"ok": True, "yt_dlp_upgraded": yt_dlp_upgraded, "freed_bytes": freed}
+
+
+@app.get("/api/system/check-update", dependencies=[Depends(require_auth)])
+async def system_check_update() -> Dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(executor, _check_updates_sync)
+
+
+@app.post("/api/system/update", dependencies=[Depends(require_auth)])
+async def system_update() -> Dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(executor, _apply_update_sync)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"更新失敗：{exc}")
+    schedule_process_restart(0.6)
+    return result
+
+
+@app.post("/api/system/restart", dependencies=[Depends(require_auth)])
+async def system_restart() -> Dict[str, Any]:
+    freed = purge_all_temp_files()
+    schedule_process_restart(0.5)
+    return {"ok": True, "freed_bytes": freed}
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
