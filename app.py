@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 GITHUB_REPO = "yenfu412/tubesave-youtube-downloader"
 GITHUB_BRANCH = "main"
 
@@ -104,7 +104,7 @@ def require_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="請先輸入密碼登入")
 
 
-app = FastAPI(title="TubeSave — YouTube 影片下載器")
+app = FastAPI(title="YenDownloader — 影片下載器")
 
 app.add_middleware(
     CORSMiddleware,
@@ -689,6 +689,7 @@ async def auth_logout():
 async def health(request: Request) -> Dict[str, Any]:
     return {
         "status": "ok",
+        "app_version": APP_VERSION,
         "ffmpeg": HAS_FFMPEG,
         "yt_dlp_installed": HAS_YT_DLP,
         "yt_dlp_version": YT_DLP_VERSION,
