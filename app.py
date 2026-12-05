@@ -109,8 +109,8 @@ class DownloadCancelledError(Exception):
     pass
 
 
-YOUTUBE_URL_RE = re.compile(
-    r"^(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/.+",
+SUPPORTED_URL_RE = re.compile(
+    r"^(https?://)?(www\.|m\.|mobile\.|music\.)?(youtube\.com|youtu\.be|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com)/.+",
     re.IGNORECASE,
 )
 
@@ -132,8 +132,8 @@ class DownloadRequest(BaseModel):
     audio_bitrate: Optional[str] = "192"
 
 
-def is_valid_youtube_url(url: str) -> bool:
-    return bool(YOUTUBE_URL_RE.match(url.strip()))
+def is_supported_url(url: str) -> bool:
+    return bool(SUPPORTED_URL_RE.match(url.strip()))
 
 
 def sanitize_filename(name: str, max_len: int = 120) -> str:
@@ -214,16 +214,21 @@ def extract_video_info(url: str) -> Dict[str, Any]:
 
     # Collect video formats grouped by resolution height
     video_by_height: Dict[int, Dict[str, Any]] = {}
+    has_separate_audio = bool(audio_streams)
 
     for f in raw_formats:
         vcodec = f.get("vcodec")
         height = f.get("height")
-        if not height or vcodec in (None, "none"):
+        if not height or vcodec == "none":
+            continue
+        if vcodec is None and f.get("acodec") not in (None, "none"):
             continue
         if height < 144:
             continue
 
-        has_audio = f.get("acodec") not in (None, "none")
+        acodec = f.get("acodec")
+        # On platforms like X/Twitter, muxed MP4/HLS streams often report acodec=None (unknown, muxed in container)
+        has_audio = (acodec not in (None, "none")) or (acodec is None and not has_separate_audio)
         if not HAS_FFMPEG and not has_audio:
             continue
 
@@ -235,24 +240,27 @@ def extract_video_info(url: str) -> Dict[str, Any]:
         if v_size is not None:
             total_size = v_size if has_audio else (v_size + (best_audio_size or 0))
 
+        # Prefer direct HTTP MP4 over m3u8/HLS when same resolution & codec
+        is_direct_http = (f.get("protocol") or "").startswith("http") and "m3u8" not in (f.get("protocol") or "")
+
         score = (
             1 if (ext == "mp4" and is_h264) else 0,
             1 if ext == "mp4" else 0,
+            1 if is_direct_http else 0,
             fps,
             f.get("tbr") or f.get("vbr") or 0,
         )
 
         existing = video_by_height.get(height)
         if existing is None or score > existing["_score"]:
-            if HAS_FFMPEG:
-                if has_audio:
-                    fmt_spec = f.get("format_id")
-                else:
-                    fmt_spec = (
-                        f"bestvideo[height={height}][ext=mp4]+bestaudio[ext=m4a]/"
-                        f"bestvideo[height={height}]+bestaudio/"
-                        f"best[height<={height}]"
-                    )
+            if has_audio or not has_separate_audio:
+                fmt_spec = f.get("format_id")
+            elif HAS_FFMPEG:
+                fmt_spec = (
+                    f"bestvideo[height={height}][ext=mp4]+bestaudio[ext=m4a]/"
+                    f"bestvideo[height={height}]+bestaudio/"
+                    f"best[height<={height}]"
+                )
             else:
                 fmt_spec = f.get("format_id")
 
@@ -291,6 +299,21 @@ def extract_video_info(url: str) -> Dict[str, Any]:
         key=lambda x: x["height"],
         reverse=True,
     )
+
+    if not video_formats:
+        video_formats.append(
+            {
+                "format_id": "bestvideo+bestaudio/best" if HAS_FFMPEG else "best",
+                "height": info.get("height") or 720,
+                "label": "最佳畫質",
+                "quality_tag": "自動選擇",
+                "fps": int(round(info.get("fps") or 30)),
+                "ext": "mp4",
+                "codec": "MP4",
+                "filesize": info.get("filesize") or info.get("filesize_approx"),
+                "needs_merge": False,
+            }
+        )
 
     audio_formats: List[Dict[str, Any]] = []
     if HAS_FFMPEG:
@@ -643,16 +666,16 @@ async def health(request: Request) -> Dict[str, Any]:
 @app.post("/api/info", dependencies=[Depends(require_auth)])
 async def get_info(req: InfoRequest) -> Dict[str, Any]:
     url = req.url.strip()
-    if not url or not is_valid_youtube_url(url):
+    if not url or not is_supported_url(url):
         raise HTTPException(
             status_code=400,
-            detail="請輸入有效的 YouTube 影片網址（例如 https://www.youtube.com/watch?v=... 或 https://youtu.be/...）",
+            detail="請輸入有效的 YouTube 或 X (Twitter) 影片網址",
         )
 
     if not HAS_YT_DLP:
         raise HTTPException(
             status_code=503,
-            detail="目前環境尚未安裝 yt-dlp（離線預覽模式）。將專案下載至您的電腦並執行啟動腳本後，即可直接解析並下載任何 YouTube 影片。",
+            detail="目前環境尚未安裝 yt-dlp（離線預覽模式）。將專案下載至您的電腦並執行啟動腳本後，即可直接解析並下載影片。",
         )
 
     loop = asyncio.get_running_loop()
@@ -668,8 +691,8 @@ async def get_info(req: InfoRequest) -> Dict[str, Any]:
 async def start_download(req: DownloadRequest) -> Dict[str, Any]:
     cleanup_old_jobs()
     url = req.url.strip()
-    if not url or not is_valid_youtube_url(url):
-        raise HTTPException(status_code=400, detail="請提供有效的 YouTube 網址")
+    if not url or not is_supported_url(url):
+        raise HTTPException(status_code=400, detail="請提供有效的 YouTube 或 X (Twitter) 網址")
 
     if not HAS_YT_DLP:
         raise HTTPException(
