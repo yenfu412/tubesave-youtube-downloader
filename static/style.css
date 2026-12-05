@@ -175,8 +175,11 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
+.topbar-btn,
 .logout-btn {
   border: 1px solid var(--border);
   background: var(--surface);
@@ -187,13 +190,75 @@ body {
   padding: 5px 11px;
   border-radius: 999px;
   cursor: pointer;
+  box-shadow: var(--shadow-sm);
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
+.topbar-btn:hover:not(:disabled),
 .logout-btn:hover {
   background: var(--surface-subtle);
   color: var(--ink);
   border-color: var(--border-strong);
+}
+
+.topbar-btn-warn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border-color: var(--accent-border);
+}
+
+.topbar-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.system-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 11px 14px;
+  margin-bottom: 10px;
+  box-shadow: var(--shadow-sm);
+  font-size: 0.86rem;
+  color: var(--ink-secondary);
+}
+
+.system-banner-text {
+  flex: 1;
+  min-width: 220px;
+}
+
+.system-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.apply-update-btn {
+  border: none;
+  background: var(--ink);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.apply-update-btn:hover:not(:disabled) {
+  background: #2c2c31;
+}
+
+.apply-update-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .page-shell {
