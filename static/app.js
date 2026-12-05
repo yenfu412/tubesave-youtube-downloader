@@ -159,6 +159,11 @@
         showAppShell(Boolean(data.auth_enabled));
       }
 
+      const footerVersion = document.getElementById("footerVersion");
+      if (footerVersion && data.app_version) {
+        footerVersion.textContent = `YenDownloader v${data.app_version}${data.yt_dlp_version ? ` · yt-dlp ${data.yt_dlp_version}` : ""}`;
+      }
+
       if (data.yt_dlp_installed && data.ffmpeg) {
         ffmpegBadge.textContent = "已就緒 · 支援 4K / MP3 合併";
         ffmpegBadge.classList.add("ready");
