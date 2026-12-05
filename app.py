@@ -109,10 +109,7 @@ class DownloadCancelledError(Exception):
     pass
 
 
-SUPPORTED_URL_RE = re.compile(
-    r"^(https?://)?(www\.|m\.|mobile\.|music\.)?(youtube\.com|youtu\.be|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com)/.+",
-    re.IGNORECASE,
-)
+import ipaddress
 
 
 class LoginRequest(BaseModel):
@@ -133,7 +130,24 @@ class DownloadRequest(BaseModel):
 
 
 def is_supported_url(url: str) -> bool:
-    return bool(SUPPORTED_URL_RE.match(url.strip()))
+    raw = url.strip()
+    if not raw:
+        return False
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        return False
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if not host or "." not in host:
+        return False
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 def sanitize_filename(name: str, max_len: int = 120) -> str:
@@ -186,6 +200,11 @@ def extract_video_info(url: str) -> Dict[str, Any]:
 
     if not info:
         raise ValueError("無法解析此影片資訊")
+
+    if info.get("_type") == "playlist" and info.get("entries"):
+        first_entry = next((e for e in info["entries"] if e), None)
+        if first_entry:
+            info = first_entry
 
     duration = info.get("duration")
     raw_formats = info.get("formats") or []
@@ -669,7 +688,7 @@ async def get_info(req: InfoRequest) -> Dict[str, Any]:
     if not url or not is_supported_url(url):
         raise HTTPException(
             status_code=400,
-            detail="請輸入有效的 YouTube 或 X (Twitter) 影片網址",
+            detail="請輸入有效的影片網址（須以 http:// 或 https:// 開頭，支援 YouTube、Facebook、Threads、X、Instagram 等）",
         )
 
     if not HAS_YT_DLP:
@@ -692,7 +711,7 @@ async def start_download(req: DownloadRequest) -> Dict[str, Any]:
     cleanup_old_jobs()
     url = req.url.strip()
     if not url or not is_supported_url(url):
-        raise HTTPException(status_code=400, detail="請提供有效的 YouTube 或 X (Twitter) 網址")
+        raise HTTPException(status_code=400, detail="請提供有效的影片網址（須以 http:// 或 https:// 開頭）")
 
     if not HAS_YT_DLP:
         raise HTTPException(
