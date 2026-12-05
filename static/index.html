@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TubeSave — 萬用影音畫質下載器</title>
+  <title>YenDownloader — 影片下載器</title>
   <meta name="description" content="貼上 YouTube、Facebook、Threads、X (Twitter)、Instagram 或 TikTok 影片網址，自由選擇畫質或純音訊格式下載至電腦。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=8" />
+  <link rel="stylesheet" href="/static/style.css?v=9" />
 </head>
 <body>
   <div id="authGate" class="auth-gate hidden" aria-live="polite">
@@ -19,13 +19,13 @@
             <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 18.5h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </span>
-        <span class="brand-name">TubeSave</span>
+        <span class="brand-name">YenDownloader</span>
       </div>
       <h1 class="auth-title">輸入密碼以繼續</h1>
       <p class="auth-subtitle">此下載器已啟用密碼保護，驗證後即可進入使用。</p>
 
       <form id="loginForm" class="auth-form" autocomplete="on">
-        <input type="text" name="username" value="tubesave" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true" />
+        <input type="text" name="username" value="yendownloader" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true" />
         <div class="auth-input-wrap">
           <input
             type="password"
@@ -65,7 +65,7 @@
             <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 18.5h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </span>
-        <span class="brand-name">TubeSave</span>
+        <span class="brand-name">YenDownloader</span>
       </div>
       <div class="status-group" id="systemStatus" aria-live="polite">
         <span class="status-chip" id="ffmpegBadge">檢查環境中…</span>
@@ -89,7 +89,7 @@
 
     <main class="main-content">
       <section class="hero">
-        <h1>萬用影片下載器</h1>
+        <h1>影片下載器</h1>
         <p class="hero-subtitle">支援 YouTube、Facebook、Threads、X (Twitter)、Instagram、TikTok 等平台，自由挑選畫質或純音訊下載。</p>
 
         <form id="parseForm" class="url-bar" novalidate>
@@ -239,9 +239,10 @@
 
     <footer class="footer">
       <p>請僅下載您擁有合法使用權或個人備份用途的影片內容。</p>
+      <p id="footerVersion" class="footer-version">YenDownloader v1.5.1</p>
     </footer>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>
