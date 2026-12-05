@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=7" />
+  <link rel="stylesheet" href="/static/style.css?v=8" />
 </head>
 <body>
   <div id="authGate" class="auth-gate hidden" aria-live="polite">
@@ -69,9 +69,23 @@
       </div>
       <div class="status-group" id="systemStatus" aria-live="polite">
         <span class="status-chip" id="ffmpegBadge">檢查環境中…</span>
+        <button type="button" id="checkUpdateBtn" class="topbar-btn" title="檢查網站與 yt-dlp 是否有新版本">檢查更新</button>
+        <button type="button" id="restartBtn" class="topbar-btn topbar-btn-warn" title="重啟服務並清除所有卡住的任務與暫存檔">重啟服務</button>
         <button type="button" id="logoutBtn" class="logout-btn hidden">登出</button>
       </div>
     </header>
+
+    <div id="systemBanner" class="system-banner hidden" aria-live="polite">
+      <div class="system-banner-text" id="systemBannerText"></div>
+      <div class="system-banner-actions">
+        <button type="button" id="applyUpdateBtn" class="apply-update-btn hidden">立即更新並重啟</button>
+        <button type="button" id="closeSystemBannerBtn" class="icon-btn" aria-label="關閉訊息">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+            <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
 
     <main class="main-content">
       <section class="hero">
@@ -228,6 +242,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>
