@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TubeSave — YouTube / X 影片畫質下載器</title>
-  <meta name="description" content="貼上 YouTube 或 X (Twitter) 影片網址，自由選擇畫質或純音訊格式下載至電腦。" />
+  <title>TubeSave — 萬用影音畫質下載器</title>
+  <meta name="description" content="貼上 YouTube、Facebook、Threads、X (Twitter)、Instagram 或 TikTok 影片網址，自由選擇畫質或純音訊格式下載至電腦。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=6" />
+  <link rel="stylesheet" href="/static/style.css?v=7" />
 </head>
 <body>
   <div id="authGate" class="auth-gate hidden" aria-live="polite">
@@ -75,8 +75,8 @@
 
     <main class="main-content">
       <section class="hero">
-        <h1>YouTube / X 影片下載器</h1>
-        <p class="hero-subtitle">貼上 YouTube 或 X (Twitter) 影片網址，挑選想保存的畫質或音訊格式，直接下載到電腦。</p>
+        <h1>萬用影片下載器</h1>
+        <p class="hero-subtitle">支援 YouTube、Facebook、Threads、X (Twitter)、Instagram、TikTok 等平台，自由挑選畫質或純音訊下載。</p>
 
         <form id="parseForm" class="url-bar" novalidate>
           <div class="input-wrap">
@@ -88,7 +88,7 @@
               type="url"
               id="urlInput"
               name="url"
-              placeholder="貼上 YouTube 或 X (Twitter) 影片網址（例如 https://x.com/... 或 https://youtu.be/...）"
+              placeholder="貼上影片網址（YouTube / Facebook / Threads / X / Instagram / TikTok…）"
               autocomplete="off"
               spellcheck="false"
               required
@@ -203,7 +203,7 @@
           <span class="step-num">01</span>
           <div>
             <h3>複製網址</h3>
-            <p>複製任意 YouTube 影片、Shorts 或 X (Twitter) 貼文連結並貼上。</p>
+            <p>複製 YouTube、Facebook、Threads、X、IG 或 TikTok 的影片連結並貼上。</p>
           </div>
         </div>
         <div class="guide-step">
@@ -228,6 +228,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>
