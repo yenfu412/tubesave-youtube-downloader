@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -33,7 +34,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.6.0"
 GITHUB_REPO = "yenfu412/tubesave-youtube-downloader"
 GITHUB_BRANCH = "main"
 
@@ -142,6 +143,7 @@ class DownloadRequest(BaseModel):
     mode: str = "video"  # "video" or "audio"
     audio_format: Optional[str] = "mp3"  # "mp3" or "m4a"
     audio_bitrate: Optional[str] = "192"
+    title: Optional[str] = None
 
 
 def is_supported_url(url: str) -> bool:
@@ -198,7 +200,205 @@ def estimate_filesize(fmt: Dict[str, Any], duration: Optional[float]) -> Optiona
     return None
 
 
+def is_threads_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
+    return host in ("threads.net", "www.threads.net", "threads.com", "www.threads.com")
+
+
+def _extract_meta_tag(page_html: str, prop: str) -> str:
+    m = re.search(
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
+        page_html,
+        re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(
+            rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
+            page_html,
+            re.IGNORECASE,
+        )
+    return html.unescape(m.group(1)).strip() if m else ""
+
+
+def extract_threads_info(url: str) -> Dict[str, Any]:
+    parsed = urllib.parse.urlparse(url.strip())
+    clean_path = parsed.path.rstrip("/")
+    candidate_urls = [
+        f"https://www.threads.net{clean_path}",
+        f"https://www.threads.com{clean_path}",
+        f"https://www.threads.net{clean_path}/embed",
+    ]
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+    }
+
+    page_html = ""
+    raw_videos: List[Dict[str, Any]] = []
+    seen_urls: set = set()
+
+    for candidate in candidate_urls:
+        try:
+            req = urllib.request.Request(candidate, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+
+        if not page_html:
+            page_html = body
+
+        # 1) Parse embedded JSON "video_versions":[{...}]
+        for match in re.finditer(r'"video_versions"\s*:\s*(\[\s*\{.*?\}\s*\])', body):
+            try:
+                arr = json.loads(match.group(1))
+                for item in arr:
+                    vurl = item.get("url")
+                    if not vurl or vurl in seen_urls:
+                        continue
+                    seen_urls.add(vurl)
+                    raw_videos.append(
+                        {
+                            "url": vurl,
+                            "width": int(item.get("width") or 0),
+                            "height": int(item.get("height") or 0),
+                        }
+                    )
+            except Exception:
+                continue
+
+        # 2) Fallback: og:video / og:video:secure_url meta tags
+        for prop in ("og:video:secure_url", "og:video"):
+            og_vid = _extract_meta_tag(body, prop)
+            if og_vid and og_vid not in seen_urls and og_vid.startswith("http"):
+                seen_urls.add(og_vid)
+                raw_videos.append({"url": og_vid, "width": 0, "height": 0})
+
+        if raw_videos:
+            page_html = body
+            break
+
+    if not raw_videos:
+        raise ValueError(
+            "找不到可公開下載的 Threads 影片串流（可能是純文字/圖片貼文、私人帳號，或 Threads 暫時限制了公開抓取）。"
+        )
+
+    # Sort highest resolution first and group by height
+    raw_videos.sort(key=lambda v: (v["height"], v["width"]), reverse=True)
+    video_formats: List[Dict[str, Any]] = []
+    seen_heights: set = set()
+    for idx, v in enumerate(raw_videos):
+        h = v["height"]
+        key = h if h > 0 else f"idx-{idx}"
+        if key in seen_heights:
+            continue
+        seen_heights.add(key)
+        label = f"{h}p" if h >= 144 else (f"影片串流 {idx + 1}" if len(raw_videos) > 1 else "原始畫質")
+        tag = format_quality_tag(h) if h >= 144 else "Threads 原片"
+        video_formats.append(
+            {
+                "format_id": f"direct::{v['url']}",
+                "height": h or 720,
+                "label": label,
+                "quality_tag": tag,
+                "fps": 30,
+                "ext": "mp4",
+                "codec": "H.264",
+                "filesize": None,
+                "needs_merge": False,
+            }
+        )
+
+    best_direct_url = raw_videos[0]["url"]
+    audio_formats: List[Dict[str, Any]] = []
+    if HAS_FFMPEG:
+        audio_formats.append(
+            {
+                "format_id": f"direct::{best_direct_url}",
+                "label": "MP3 320 kbps",
+                "quality_tag": "極致音質",
+                "ext": "mp3",
+                "bitrate": "320",
+                "filesize": None,
+            }
+        )
+        audio_formats.append(
+            {
+                "format_id": f"direct::{best_direct_url}",
+                "label": "MP3 192 kbps",
+                "quality_tag": "標準音質",
+                "ext": "mp3",
+                "bitrate": "192",
+                "filesize": None,
+            }
+        )
+    audio_formats.append(
+        {
+            "format_id": f"direct::{best_direct_url}",
+            "label": "M4A 音軌",
+            "quality_tag": "音訊提取",
+            "ext": "m4a",
+            "bitrate": "0",
+            "filesize": None,
+        }
+    )
+
+    m_user = re.search(r"/@([^/]+)/post/([^/?]+)", clean_path)
+    uploader = f"@{m_user.group(1)}" if m_user else "Threads"
+    post_id = m_user.group(2) if m_user else "threads_post"
+
+    og_desc = _extract_meta_tag(page_html, "og:description")
+    og_title = _extract_meta_tag(page_html, "og:title")
+    title = og_desc or og_title or f"Threads 影片 ({uploader})"
+    if len(title) > 90:
+        title = title[:87] + "..."
+    thumbnail = _extract_meta_tag(page_html, "og:image") or None
+
+    return {
+        "id": post_id,
+        "title": title,
+        "uploader": uploader,
+        "duration": None,
+        "duration_string": "",
+        "view_count": None,
+        "thumbnail": thumbnail,
+        "webpage_url": url,
+        "has_ffmpeg": HAS_FFMPEG,
+        "video_formats": video_formats,
+        "audio_formats": audio_formats,
+    }
+
+
 def extract_video_info(url: str) -> Dict[str, Any]:
+    if is_threads_url(url):
+        if HAS_YT_DLP and yt_dlp is not None:
+            try:
+                ydl_opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    "skip_download": True,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                if info and (info.get("formats") or info.get("url")):
+                    pass
+                else:
+                    return extract_threads_info(url)
+            except Exception:
+                return extract_threads_info(url)
+        else:
+            return extract_threads_info(url)
+
     if not HAS_YT_DLP or yt_dlp is None:
         raise RuntimeError(
             "伺服器尚未安裝 yt-dlp 套件。請在您的電腦執行 pip install -r requirements.txt 後再試。"
@@ -426,7 +626,123 @@ def cleanup_old_jobs(max_age_seconds: int = 1800) -> None:
             shutil.rmtree(job_dir, ignore_errors=True)
 
 
+def _run_direct_download(
+    job_id: str, req: DownloadRequest, cancel_event: threading.Event
+) -> None:
+    direct_url = req.format_id[len("direct::") :]
+    job_dir = DOWNLOAD_ROOT / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    update_job(
+        job_id,
+        status="downloading",
+        stage="正在下載影片串流...",
+        percent=0.0,
+        job_dir=str(job_dir),
+    )
+
+    raw_mp4 = job_dir / "source.mp4"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.threads.net/",
+    }
+
+    try:
+        request_obj = urllib.request.Request(direct_url, headers=headers)
+        with urllib.request.urlopen(request_obj, timeout=30) as resp, raw_mp4.open(
+            "wb"
+        ) as out_f:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            started = time.time()
+            is_audio = req.mode == "audio"
+            max_dl_pct = 80.0 if is_audio else 98.0
+
+            while True:
+                if cancel_event.is_set():
+                    raise DownloadCancelledError("使用者已中斷下載")
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                downloaded += len(chunk)
+                elapsed = max(0.05, time.time() - started)
+                speed = downloaded / elapsed
+                pct = (downloaded / total * max_dl_pct) if total > 0 else min(max_dl_pct, 50.0)
+                eta = int((total - downloaded) / speed) if (total > 0 and speed > 0) else None
+                update_job(
+                    job_id,
+                    status="downloading",
+                    stage="正在下載媒體串流...",
+                    percent=round(min(pct, max_dl_pct), 1),
+                    speed=speed,
+                    eta=eta,
+                )
+
+        if cancel_event.is_set():
+            raise DownloadCancelledError("使用者已中斷下載")
+
+        base_title = sanitize_filename(req.title or "threads_video")
+        output_file = raw_mp4
+        ext = "mp4"
+
+        if req.mode == "audio" and HAS_FFMPEG:
+            target_ext = "mp3" if req.audio_format == "mp3" else "m4a"
+            converted = job_dir / f"output.{target_ext}"
+            update_job(
+                job_id,
+                status="merging",
+                stage=f"正在提取音訊 ({target_ext.upper()})...",
+                percent=85.0,
+                speed=None,
+                eta=None,
+                merge_started_at=time.time(),
+            )
+            cmd = ["ffmpeg", "-y", "-i", str(raw_mp4), "-vn"]
+            if target_ext == "mp3":
+                cmd += ["-b:a", f"{req.audio_bitrate or '192'}k", str(converted)]
+            else:
+                cmd += ["-c:a", "copy", str(converted)]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            output_file = converted
+            ext = target_ext
+
+        clean_name = f"{base_title}.{ext}"
+        update_job(
+            job_id,
+            status="ready",
+            stage="準備完成，正在儲存至電腦...",
+            percent=100.0,
+            filepath=str(output_file),
+            filename=clean_name,
+            filesize=output_file.stat().st_size,
+        )
+    except DownloadCancelledError:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        update_job(job_id, status="cancelled", stage="已中斷下載", speed=None, eta=None, error=None)
+    except Exception as exc:
+        if cancel_event.is_set():
+            shutil.rmtree(job_dir, ignore_errors=True)
+            update_job(job_id, status="cancelled", stage="已中斷下載", speed=None, eta=None, error=None)
+            return
+        update_job(job_id, status="error", stage="下載失敗", error=str(exc))
+
+
 def run_download_job(job_id: str, req: DownloadRequest) -> None:
+    with jobs_lock:
+        cancel_event = job_cancel_events.get(job_id) or threading.Event()
+
+    if cancel_event.is_set():
+        update_job(job_id, status="cancelled", stage="已中斷下載", speed=None, eta=None)
+        return
+
+    if req.format_id.startswith("direct::"):
+        _run_direct_download(job_id, req, cancel_event)
+        return
+
     if not HAS_YT_DLP or yt_dlp is None:
         update_job(
             job_id,
@@ -434,13 +750,6 @@ def run_download_job(job_id: str, req: DownloadRequest) -> None:
             stage="下載失敗",
             error="伺服器尚未安裝 yt-dlp 套件，請先執行 pip install -r requirements.txt。",
         )
-        return
-
-    with jobs_lock:
-        cancel_event = job_cancel_events.get(job_id) or threading.Event()
-
-    if cancel_event.is_set():
-        update_job(job_id, status="cancelled", stage="已中斷下載", speed=None, eta=None)
         return
 
     job_dir = DOWNLOAD_ROOT / job_id
