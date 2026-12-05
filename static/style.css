@@ -1070,6 +1070,14 @@ body {
   margin: 0;
 }
 
+.footer-version {
+  margin-top: 6px !important;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+  opacity: 0.85;
+}
+
 /* Responsive */
 @media (max-width: 680px) {
   .url-bar {
